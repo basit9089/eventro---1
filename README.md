@@ -172,6 +172,7 @@ and reports success. The database is left exactly as it found it.
 | --- | --- | --- | --- |
 | GET | `/health` | none | Uptime / smoke check |
 | POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |
+| POST | `/auth/login` | none | Body: `{ email, password }`. Returns the same safe user shape as register, or `401` with `"Invalid email or password."` on failure. |
 
 ## Branch model
 

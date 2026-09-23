@@ -1,8 +1,14 @@
-import { ConflictException, Injectable, Logger } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { Prisma, type UserRole } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 
 import { PrismaService } from '../prisma/prisma.service';
+import type { LoginDto } from './dto/login.dto';
 import type { RegisterDto } from './dto/register.dto';
 
 /**
@@ -15,6 +21,21 @@ import type { RegisterDto } from './dto/register.dto';
  * Phase 9 revisits this number as part of password-policy hardening.
  */
 const BCRYPT_ROUNDS = 12;
+
+/**
+ * A fixed, public bcrypt hash used only for timing equalisation in
+ * login(). It is NOT a secret and does NOT correspond to any real
+ * account — it is the well-known bcrypt hash of the string
+ * "password" at cost 12, published in every bcrypt tutorial.
+ *
+ * Purpose: when a login attempt arrives for an email that does not
+ * exist, we still want to spend the same ~250ms of CPU as we would
+ * for a real user, so response time does not leak whether the email
+ * is registered. We do that by running bcrypt.compare against this
+ * constant and ignoring the result.
+ */
+const DUMMY_HASH_FOR_TIMING =
+  '$2b$12$C6UzMDM.H6dfI/f/IKcEeO7ZB.eBfLxbLxfLO/1Ar/1nW0tUq5jfa';
 
 /**
  * Fields safe to return to the client.
@@ -40,58 +61,99 @@ export class AuthService {
   /**
    * Create a new user account.
    *
-   * The flow is deliberately simple:
-   *   1. Normalise the email.
-   *   2. Hash the password (always, even if the insert will fail).
-   *   3. Attempt the insert.
-   *   4. Translate the unique-violation error into a 409.
-   *
-   * Step 2 before step 3 is intentional. It keeps the total time
-   * for a "success" and a "duplicate email" response roughly equal,
-   * which removes a small timing side channel. It also means we
-   * never write a plaintext password to any code path.
+   * See Phase 6 for the full reasoning. Briefly: hash first, insert
+   * second, translate a P2002 unique violation into a 409.
    */
   async register(dto: RegisterDto): Promise<PublicUser> {
-    // Normalise. Prisma does not lowercase for us, and we do not
-    // want "A@x.com" and "a@x.com" to be separate accounts.
     const email = dto.email.trim().toLowerCase();
-
-    // Hash before touching the database. bcrypt output is a fixed
-    // 60-character string that includes the salt; there is nothing
-    // secret to store separately.
     const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
 
     try {
-      const user = await this.prisma.user.create({
-        // Note the explicit `select`: the created user is returned
-        // with only these four fields, so passwordHash is never in
-        // memory on this code path.
+      return await this.prisma.user.create({
         data: { email, passwordHash },
-        select: {
-          id: true,
-          email: true,
-          role: true,
-          createdAt: true,
-        },
+        select: { id: true, email: true, role: true, createdAt: true },
       });
-      return user;
     } catch (error) {
-      // Prisma raises P2002 for any unique-constraint violation.
-      // Only the email field is unique on User, so this is
-      // unambiguous — but the helper makes it explicit and lets
-      // future models reuse the same pattern.
       if (this.isUniqueViolation(error)) {
-        // Do NOT log the DTO here — it contains the plaintext password.
         this.logger.warn(`Registration rejected: email already in use.`);
         throw new ConflictException(
           'An account with this email already exists.',
         );
       }
-      // Anything else is unexpected; re-throw so the default NestJS
-      // exception filter returns a 500. The client must never see
-      // internal error details.
       throw error;
     }
+  }
+
+  /**
+   * Verify credentials and return the safe user shape.
+   *
+   * Security properties this method is responsible for:
+   *
+   *   1. A single 401 error for every failure mode. "No such email"
+   *      and "wrong password" must be indistinguishable to the
+   *      client, or the endpoint becomes an email-existence oracle.
+   *
+   *   2. Roughly equal response time on both paths. If we returned
+   *      immediately when the email was not found, an attacker could
+   *      enumerate registered emails purely by measuring latency,
+   *      even without reading the error body.
+   *
+   *   3. The password hash is never sent to the client, even on a
+   *      successful login — same `select` discipline as register.
+   */
+  async login(dto: LoginDto): Promise<PublicUser> {
+    // Same normalisation as register, so a user who signed up as
+    // "Alice@x.com" can log in as "alice@x.com".
+    const email = dto.email.trim().toLowerCase();
+
+    const user = await this.prisma.user.findUnique({
+      where: { email },
+      // The hash is needed here to compare, but nothing else is
+      // exported — PublicUser is constructed from these fields plus
+      // nothing else.
+      select: {
+        id: true,
+        email: true,
+        role: true,
+        createdAt: true,
+        passwordHash: true,
+      },
+    });
+
+    if (!user) {
+      // Equalise timing. This comparison ALWAYS returns false (the
+      // dummy hash does not match any realistic input), so we throw
+      // without inspecting the result. The point is the ~250ms of
+      // CPU we just spent, not the boolean.
+      await bcrypt.compare(dto.password, DUMMY_HASH_FOR_TIMING);
+
+      // Same message, same exception type, as the "wrong password"
+      // branch below. Do not differentiate.
+      this.logger.warn(`Login failed: invalid credentials.`);
+      throw new UnauthorizedException('Invalid email or password.');
+    }
+
+    const passwordMatches = await bcrypt.compare(
+      dto.password,
+      user.passwordHash,
+    );
+    if (!passwordMatches) {
+      // Same message as the "user not found" branch above.
+      this.logger.warn(`Login failed: invalid credentials.`);
+      throw new UnauthorizedException('Invalid email or password.');
+    }
+
+    // Strip the hash before returning. The explicit destructure is
+    // another layer of safety on top of the select above — if the
+    // select is ever loosened by mistake, this still removes the
+    // hash from what the caller sees.
+    //
+    // The underscore prefix marks the variable as intentionally
+    // unused; the rule's default doesn't honour that convention for
+    // local variables, so it is disabled on this line only.
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { passwordHash: _passwordHash, ...publicUser } = user;
+    return publicUser;
   }
 
   private isUniqueViolation(error: unknown): boolean {

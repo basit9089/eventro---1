@@ -1,6 +1,7 @@
 import { Body, Controller, HttpCode, HttpStatus, Post } from '@nestjs/common';
 
 import { AuthService, type PublicUser } from './auth.service';
+import { LoginDto } from './dto/login.dto';
 import { RegisterDto } from './dto/register.dto';
 
 /**
@@ -20,5 +21,14 @@ export class AuthController {
   @HttpCode(HttpStatus.CREATED)
   register(@Body() dto: RegisterDto): Promise<PublicUser> {
     return this.authService.register(dto);
+  }
+
+  // POST /auth/login
+  // 200 OK on success. Nothing is created, so 200 is correct —
+  // 201 would misrepresent "logged in" as "a resource was created".
+  @Post('login')
+  @HttpCode(HttpStatus.OK)
+  login(@Body() dto: LoginDto): Promise<PublicUser> {
+    return this.authService.login(dto);
   }
 }
