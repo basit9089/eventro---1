@@ -12,7 +12,10 @@
     "sourceMap": true,
     "declaration": false,
     "removeComments": false,
-    "incremental": true,
+    // NOTE: `incremental` is intentionally NOT enabled. With
+    // `nest build`'s `deleteOutDir`, a surviving .tsbuildinfo makes
+    // tsc skip files whose outputs were wiped -> dist ends up with
+    // missing entries. The API is small; full rebuilds are cheap.
     // NestJS relies on decorator metadata at runtime.
     "experimentalDecorators": true,
     "emitDecoratorMetadata": true,

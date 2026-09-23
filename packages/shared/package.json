@@ -1,0 +1,20 @@
+{
+  "name": "@eventra/shared",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Types and constants shared between the Eventra web and api apps.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit",
+    "prepare": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0"
+  }
+}

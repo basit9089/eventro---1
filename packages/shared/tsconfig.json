@@ -1,0 +1,24 @@
+{
+  // Same base strictness as the rest of the monorepo.
+  // Compiled to CommonJS so both Next.js (via bundler) and NestJS
+  // (via tsc) can consume the output without extra configuration.
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "composite": true,
+    "incremental": true,
+    // `verbatimModuleSyntax` (from the base) forbids ESM `export`
+    // syntax in a CommonJS module, so it is disabled here.
+    "verbatimModuleSyntax": false
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}

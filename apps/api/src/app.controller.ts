@@ -1,6 +1,7 @@
 import { Controller, Get } from '@nestjs/common';
+import type { HealthStatus } from '@eventra/shared';
 
-import { AppService, type HealthStatus } from './app.service';
+import { AppService } from './app.service';
 
 // Root controller. `@Controller()` with no argument means routes are
 // mounted at the server root (/health, not /api/health).
