@@ -1,0 +1,6 @@
+# Anything matched here is a package in the monorepo. pnpm links them
+# together so packages can import each other by name.
+packages:
+  - 'apps/*'
+  - 'packages/*'
+  - 'tooling/*'

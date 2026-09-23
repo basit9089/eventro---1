@@ -23,7 +23,26 @@ Nothing here is usable yet.
 
 ## Getting started
 
-> Not possible yet. This section is filled in from Phase 1 onward.
+Requires Node 22 (see `.nvmrc`) and pnpm 9.
+
+```bash
+# 1. Enable Corepack (ships with Node, activates the pinned pnpm version).
+corepack enable
+
+# 2. Install all workspace dependencies.
+pnpm install
+```
+
+## Useful commands
+
+| Command | What it does |
+| --- | --- |
+| `pnpm install` | Install dependencies for every workspace package. |
+| `pnpm lint` | Run ESLint across the monorepo. |
+| `pnpm lint:fix` | Same, but auto-fix safe issues. |
+| `pnpm format` | Format everything with Prettier. |
+| `pnpm format:check` | Check formatting without writing (used by CI). |
+| `pnpm typecheck` | Type-check every workspace package that has a `typecheck` script. |
 
 ## Environment variables
 
