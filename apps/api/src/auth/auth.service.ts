@@ -4,6 +4,7 @@ import {
   Logger,
   UnauthorizedException,
 } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
 import { Prisma, type UserRole } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 
@@ -17,33 +18,22 @@ import type { RegisterDto } from './dto/register.dto';
  * 12 is a defensible modern baseline: roughly 200–300ms per hash on
  * 2024-class hardware. Invisible for a single interactive signup,
  * brutally slow for an offline attacker with a stolen hash dump.
- *
- * Phase 9 revisits this number as part of password-policy hardening.
  */
 const BCRYPT_ROUNDS = 12;
 
 /**
  * A fixed, public bcrypt hash used only for timing equalisation in
  * login(). It is NOT a secret and does NOT correspond to any real
- * account — it is the well-known bcrypt hash of the string
- * "password" at cost 12, published in every bcrypt tutorial.
- *
- * Purpose: when a login attempt arrives for an email that does not
- * exist, we still want to spend the same ~250ms of CPU as we would
- * for a real user, so response time does not leak whether the email
- * is registered. We do that by running bcrypt.compare against this
- * constant and ignoring the result.
+ * account - it is the well-known bcrypt hash of "password" at cost
+ * 12, published in every bcrypt tutorial.
  */
 const DUMMY_HASH_FOR_TIMING =
   '$2b$12$C6UzMDM.H6dfI/f/IKcEeO7ZB.eBfLxbLxfLO/1Ar/1nW0tUq5jfa';
 
 /**
- * Fields safe to return to the client.
- *
- * `passwordHash` is deliberately absent. Using an explicit `select`
- * on every Prisma query that returns a user means the hash never
- * even enters the response object to begin with — much safer than
- * loading it and then remembering to strip it.
+ * Fields safe to return to the client. `passwordHash` is deliberately
+ * absent, and every Prisma query that returns a user uses an explicit
+ * `select` so the hash never even enters the response object.
  */
 export interface PublicUser {
   id: string;
@@ -52,17 +42,31 @@ export interface PublicUser {
   createdAt: Date;
 }
 
+/**
+ * What POST /auth/login returns on success: the public user plus a
+ * signed access token the client stores and sends on future requests.
+ */
+export interface LoginResult {
+  user: PublicUser;
+  accessToken: string;
+}
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly jwt: JwtService,
+  ) {}
 
   /**
    * Create a new user account.
    *
-   * See Phase 6 for the full reasoning. Briefly: hash first, insert
-   * second, translate a P2002 unique violation into a 409.
+   * Note: this does NOT return an access token. A fresh registration
+   * is expected to be followed by a login (or, once Phase 55 lands,
+   * by email verification and then a login). Keeping token issuance
+   * out of register makes it a single, easily-audited code path.
    */
   async register(dto: RegisterDto): Promise<PublicUser> {
     const email = dto.email.trim().toLowerCase();
@@ -85,32 +89,24 @@ export class AuthService {
   }
 
   /**
-   * Verify credentials and return the safe user shape.
+   * Verify credentials and issue an access token.
    *
-   * Security properties this method is responsible for:
+   * The credential-verification half (steps 1–3 below) is unchanged
+   * from Phase 7 and retains all of its security properties:
+   * uniform error message and uniform timing for both failure modes.
    *
-   *   1. A single 401 error for every failure mode. "No such email"
-   *      and "wrong password" must be indistinguishable to the
-   *      client, or the endpoint becomes an email-existence oracle.
-   *
-   *   2. Roughly equal response time on both paths. If we returned
-   *      immediately when the email was not found, an attacker could
-   *      enumerate registered emails purely by measuring latency,
-   *      even without reading the error body.
-   *
-   *   3. The password hash is never sent to the client, even on a
-   *      successful login — same `select` discipline as register.
+   * The new half is step 4: sign a token with the user's id, email,
+   * and role. The token's lifetime is configured in auth.module.ts.
    */
-  async login(dto: LoginDto): Promise<PublicUser> {
-    // Same normalisation as register, so a user who signed up as
-    // "Alice@x.com" can log in as "alice@x.com".
+  async login(dto: LoginDto): Promise<LoginResult> {
+    // 1. Normalise the email, so "Alice@x.com" and "alice@x.com"
+    //    resolve to the same account.
     const email = dto.email.trim().toLowerCase();
 
+    // 2. Look the user up. passwordHash is included only because we
+    //    need it to compare; nothing here returns it.
     const user = await this.prisma.user.findUnique({
       where: { email },
-      // The hash is needed here to compare, but nothing else is
-      // exported — PublicUser is constructed from these fields plus
-      // nothing else.
       select: {
         id: true,
         email: true,
@@ -120,40 +116,69 @@ export class AuthService {
       },
     });
 
+    // 3a. User not found - run a dummy comparison so the response
+    //     takes the same time as a wrong-password response would,
+    //     then throw the same generic error.
     if (!user) {
-      // Equalise timing. This comparison ALWAYS returns false (the
-      // dummy hash does not match any realistic input), so we throw
-      // without inspecting the result. The point is the ~250ms of
-      // CPU we just spent, not the boolean.
       await bcrypt.compare(dto.password, DUMMY_HASH_FOR_TIMING);
-
-      // Same message, same exception type, as the "wrong password"
-      // branch below. Do not differentiate.
       this.logger.warn(`Login failed: invalid credentials.`);
       throw new UnauthorizedException('Invalid email or password.');
     }
 
+    // 3b. User found - compare the supplied password to the stored
+    //     hash. Same error, same message, as the branch above.
     const passwordMatches = await bcrypt.compare(
       dto.password,
       user.passwordHash,
     );
     if (!passwordMatches) {
-      // Same message as the "user not found" branch above.
       this.logger.warn(`Login failed: invalid credentials.`);
       throw new UnauthorizedException('Invalid email or password.');
     }
 
-    // Strip the hash before returning. The explicit destructure is
-    // another layer of safety on top of the select above — if the
-    // select is ever loosened by mistake, this still removes the
-    // hash from what the caller sees.
-    //
-    // The underscore prefix marks the variable as intentionally
-    // unused; the rule's default doesn't honour that convention for
-    // local variables, so it is disabled on this line only.
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { passwordHash: _passwordHash, ...publicUser } = user;
-    return publicUser;
+    // 4. Sign an access token. `sub` is the JWT-standard claim for
+    //    the subject (user id). `email` and `role` are custom claims
+    //    the guard uses to avoid a DB lookup per request.
+    const accessToken = await this.jwt.signAsync({
+      sub: user.id,
+      email: user.email,
+      role: user.role,
+    });
+
+    // 5. Build the response. PublicUser is constructed explicitly
+    //    (not destructured) so there is no way for a future edit to
+    //    accidentally leak passwordHash.
+    const publicUser: PublicUser = {
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      createdAt: user.createdAt,
+    };
+
+    return { user: publicUser, accessToken };
+  }
+
+  /**
+   * Load a user by id and return the safe shape, or throw 401.
+   *
+   * Used by GET /auth/me. A valid token proves *identity*; this
+   * method provides the *current state* of that user. If their role
+   * was changed by an admin since the token was signed, this returns
+   * the new value, so the client is never showing stale permissions.
+   */
+  async findByIdOrFail(id: string): Promise<PublicUser> {
+    const user = await this.prisma.user.findUnique({
+      where: { id },
+      select: { id: true, email: true, role: true, createdAt: true },
+    });
+
+    if (!user) {
+      // The token was valid, but the account no longer exists.
+      // 401 tells the client to log out and start over.
+      throw new UnauthorizedException('Account no longer exists.');
+    }
+
+    return user;
   }
 
   private isUniqueViolation(error: unknown): boolean {

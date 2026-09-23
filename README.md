@@ -111,6 +111,22 @@ These are **local-only throwaways**, not secrets. The real values live
 in `.env`, which is git-ignored. Production credentials are configured
 during deployment.
 
+### JWT secret
+
+`JWT_SECRET` signs every access token. If it is missing or set to a
+known placeholder (`"jwt secret"`, `"secret"`, `"changeme"`), the API
+refuses to start.
+
+Generate one and paste it into `.env`:
+
+```bash
+openssl rand -base64 48
+```
+
+The value is local to your machine. Never commit it, and never reuse
+it across environments — production gets its own, set during
+deployment (Phase 71).
+
 ## Database (Prisma)
 
 Eventra uses [Prisma](https://www.prisma.io/) to talk to PostgreSQL.
@@ -172,7 +188,8 @@ and reports success. The database is left exactly as it found it.
 | --- | --- | --- | --- |
 | GET | `/health` | none | Uptime / smoke check |
 | POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |
-| POST | `/auth/login` | none | Body: `{ email, password }`. Returns the same safe user shape as register, or `401` with `"Invalid email or password."` on failure. |
+| POST | `/auth/login` | none | Body: `{ email, password }`. Returns `{ user, accessToken }`, or `401` with `"Invalid email or password."` |
+| GET | `/auth/me` | Bearer | Requires `Authorization: Bearer <accessToken>`. Returns the current user. |
 
 ## Branch model
 
