@@ -1,0 +1,85 @@
+# Eventra
+
+A modern event discovery, social, and ticketing platform.
+
+People use Eventra to discover parties, seminars, conferences, concerts
+and meetups, buy tickets, get digital tickets with QR codes, follow
+friends, and review events. Hosts create and manage events, sell
+tickets, and scan attendees in. Admins keep the platform safe.
+
+## Status
+
+**Pre-alpha.** Under active construction, one small phase at a time.
+Nothing here is usable yet.
+
+## Prerequisites
+
+| Tool | Why |
+| --- | --- |
+| Git (2.28+) | Version control |
+| Node.js (LTS) | Runs the frontend and backend |
+| pnpm | Package manager for the monorepo |
+| Docker | Local PostgreSQL/PostGIS and Redis (from Phase 2) |
+
+## Getting started
+
+> Not possible yet. This section is filled in from Phase 1 onward.
+
+## Environment variables
+
+Copy the template and fill in your own values:
+
+```bash
+cp .env.example .env
+```
+
+- `.env` is **git-ignored**. Never commit it.
+- `.env.example` is **committed** and contains only placeholders.
+- Never put a real secret in a source file, and never expose a secret
+  key to the frontend.
+
+## Branch model
+
+| Branch | Purpose |
+| --- | --- |
+| `main` | Production. Only receives merges from `develop` at release time. |
+| `develop` | Integration branch. All finished work lands here. |
+| `feat/<short-name>` | A new feature, e.g. `feat/event-search` |
+| `fix/<short-name>` | A bug fix, e.g. `fix/duplicate-webhook` |
+| `chore/<short-name>` | Tooling, config, docs, e.g. `chore/ci-workflow` |
+
+**Rules**
+
+1. Never commit directly to `main` or `develop`.
+2. Branch off `develop`, do the work, then open a Pull Request **into
+   `develop`**.
+3. A phase only merges once it is tested and working.
+4. `develop` merges into `main` only at a release point.
+
+## Commit messages
+
+Short and descriptive. Conventional-commit prefixes are used for
+readability but are not enforced:
+
+```text
+feat: add event search endpoint
+fix: prevent duplicate ticket on webhook retry
+chore: initialize repository
+docs: explain branch model
+```
+
+## Development method
+
+Eventra is built in many small phases. Each phase does **one** job:
+
+1. Inspect what already exists.
+2. Explain the objective.
+3. Implement only that phase.
+4. Test it.
+5. Fix errors.
+6. Explain what changed.
+7. Stop — never roll into the next phase.
+
+The AI never implements a future phase early. If a phase needs
+something that does not exist yet, it is reported as a **dependency**
+instead of being silently built.
