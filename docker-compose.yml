@@ -1,0 +1,77 @@
+# Local development infrastructure for Eventra.
+#
+# Starts PostgreSQL (with the PostGIS extension pre-installed) and
+# Redis on your machine. Used only in development - production runs
+# on managed services, added in the deployment phase.
+#
+# Common commands (shortcuts live in the root package.json):
+#   docker compose up -d          start both services in the background
+#   docker compose down           stop them, keep the data volumes
+#   docker compose down -v        stop them AND wipe all data
+#   docker compose logs -f        follow logs from both services
+#
+# Credentials here are intentionally obvious local-only throwaways.
+# They are NOT secrets and MUST NOT be reused for anything real.
+
+services:
+  # ------------------------------------------------------------------
+  # PostgreSQL with PostGIS.
+  # The `postgis/postgis` image is the official Postgres image with
+  # the PostGIS extension already compiled in. The nearby-events phase
+  # depends on this - a plain `postgres` image would need manual setup.
+  # ------------------------------------------------------------------
+  postgres:
+    image: postgis/postgis:16-3.4
+    container_name: eventra-postgres
+    restart: unless-stopped
+    environment:
+      # Local throwaway credentials - see note above.
+      POSTGRES_USER: eventra
+      POSTGRES_PASSWORD: eventra
+      POSTGRES_DB: eventra
+      # Ensures UTF-8 and deterministic collation for predictable sorting.
+      POSTGRES_INITDB_ARGS: '--encoding=UTF8 --locale=C'
+    ports:
+      # host:container. Left side is what your apps connect to.
+      - '5432:5432'
+    volumes:
+      # Named volume so data survives `docker compose down`.
+      # Wiped only by `docker compose down -v`.
+      - eventra_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # Tells Docker when Postgres is truly ready to accept connections,
+      # not just when the container has started. Important because the
+      # first boot also runs initdb, which takes a few seconds.
+      test: ['CMD-SHELL', 'pg_isready -U eventra -d eventra']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ------------------------------------------------------------------
+  # Redis.
+  # Used for BullMQ job queues from the relevant phase onward, and
+  # earlier for simple rate limiting. No password in local dev - it
+  # is bound to localhost and never exposed.
+  # ------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: eventra-redis
+    restart: unless-stopped
+    ports:
+      - '6379:6379'
+    volumes:
+      # Persist Redis data across restarts. In dev this is mostly
+      # convenient - cached data staying warm between restarts.
+      - eventra_redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+# Named volumes - Docker manages the actual storage location.
+# Listed here so `docker compose down` keeps them and
+# `docker compose down -v` knows exactly what to remove.
+volumes:
+  eventra_postgres_data:
+  eventra_redis_data:

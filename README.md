@@ -81,6 +81,36 @@ pnpm typecheck
 
 If `format:check` fails, run `pnpm format` and commit the result.
 
+## Local infrastructure
+
+Eventra runs on PostgreSQL (with PostGIS) and Redis. Locally, both run
+in Docker via `docker-compose.yml`.
+
+```bash
+# Start the stack in the background.
+pnpm infra:up
+
+# Follow the logs.
+pnpm infra:logs          # Ctrl+C to stop following, containers keep running.
+
+# Stop the stack (data is preserved).
+pnpm infra:down
+
+# Stop and wipe all local data (nuclear option).
+docker compose down -v
+```
+
+### Connection details
+
+| Service | Host | Port | Credentials |
+| --- | --- | --- | --- |
+| PostgreSQL | `localhost` | `5432` | user/password/db: `eventra` |
+| Redis | `localhost` | `6379` | no password |
+
+These are **local-only throwaways**, not secrets. The real values live
+in `.env`, which is git-ignored. Production credentials are configured
+during deployment.
+
 ## Branch model
 
 | Branch | Purpose |
