@@ -124,8 +124,9 @@ read it from there:
 - **Prisma CLI** — every `prisma:*` script in `apps/api/package.json`
   is wrapped with `dotenv -e ../../.env --`, which loads the root
   `.env` before Prisma runs.
-- **Runtime (Phase 4+)** — the NestJS app will load the same file on
-  startup.
+- **Runtime** — `apps/api/src/main.ts` calls `dotenv.config()` with an
+  explicit path to the repo-root `.env` before NestJS boots, so the
+  connection string is present before `PrismaClient` is constructed.
 
 ### Common commands
 

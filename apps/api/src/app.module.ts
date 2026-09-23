@@ -2,11 +2,14 @@ import { Module } from '@nestjs/common';
 
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { PrismaModule } from './prisma/prisma.module';
 
 // Root module. Every future feature module (auth, events, tickets...)
 // will be imported here.
 @Module({
-  imports: [],
+  // PrismaModule is imported once, globally. Any feature module added
+  // later can inject PrismaService without re-importing it.
+  imports: [PrismaModule],
   controllers: [AppController],
   providers: [AppService],
 })
