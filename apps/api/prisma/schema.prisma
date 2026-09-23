@@ -1,0 +1,34 @@
+// Prisma schema for Eventra.
+//
+// This file describes the database structure. Prisma reads it to
+// generate a type-safe client and to run migrations.
+//
+// As of Phase 3 this file has NO MODELS - only the datasource and
+// generator. Models are added by the phase that first needs them:
+//   Phase 4  - User
+//   Phase 11 - Event, EventCategory
+//   Phase 33 - TicketType
+//   Phase 35 - Order, Payment
+//   Phase 42 - Ticket
+//   Phase 47 - Profile, Follow, FriendRequest, ...
+//   ...and so on, per section 33 of the spec.
+//
+// Keeping this file minimal until a model is needed avoids an
+// enormous unused schema.
+
+generator client {
+  // Generates the TypeScript client that the API imports at runtime.
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  // The database engine. Postgres supports everything Eventra needs,
+  // including the PostGIS extension used from Phase 21 onward.
+  provider = "postgresql"
+
+  // The connection string. Its value is read from the DATABASE_URL
+  // environment variable. The `dotenv-cli` wrapper in the api
+  // package.json scripts loads the repo-root .env before running
+  // any Prisma command, so DATABASE_URL is always present.
+  url = env("DATABASE_URL")
+}

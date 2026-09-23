@@ -111,6 +111,47 @@ These are **local-only throwaways**, not secrets. The real values live
 in `.env`, which is git-ignored. Production credentials are configured
 during deployment.
 
+## Database (Prisma)
+
+Eventra uses [Prisma](https://www.prisma.io/) to talk to PostgreSQL.
+The schema lives at `apps/api/prisma/schema.prisma`.
+
+### How the connection string is loaded
+
+`.env` lives at the **repo root**. The Prisma CLI and the API both
+read it from there:
+
+- **Prisma CLI** — every `prisma:*` script in `apps/api/package.json`
+  is wrapped with `dotenv -e ../../.env --`, which loads the root
+  `.env` before Prisma runs.
+- **Runtime (Phase 4+)** — the NestJS app will load the same file on
+  startup.
+
+### Common commands
+
+Run these from the repo root:
+
+```bash
+pnpm --filter @eventra/api prisma:validate    # check schema.prisma for errors
+pnpm --filter @eventra/api prisma:format      # format schema.prisma
+pnpm --filter @eventra/api prisma:generate    # regenerate the Prisma Client
+pnpm --filter @eventra/api prisma:studio      # open Prisma Studio (GUI)
+
+# Prove the database connection works (exit 0 == success).
+echo "SELECT 1;" | pnpm --filter @eventra/api prisma:ping
+```
+
+### Adding a model
+
+Never hand-write large migrations. Add or edit models in
+`schema.prisma`, then run (from `apps/api`):
+
+```bash
+pnpm prisma:migrate dev --name add_something
+```
+
+Migrations live in `apps/api/prisma/migrations/` and are committed.
+
 ## Branch model
 
 | Branch | Purpose |
