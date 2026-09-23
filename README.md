@@ -127,6 +127,20 @@ The value is local to your machine. Never commit it, and never reuse
 it across environments — production gets its own, set during
 deployment (Phase 71).
 
+### Refresh tokens
+
+Access tokens expire in 15 minutes. Refresh tokens expire in 7 days
+and are **rotated on every use**: presenting a refresh token revokes
+it and returns a new one, in the same "family".
+
+If a token from an old rotation is ever presented again, the API
+treats it as a possible theft signal and revokes **every** token in
+that family — including the legitimate client's. Both parties are
+forced to log in again; only the real user can.
+
+Refresh tokens are stored as SHA-256 hashes. The plaintext is only
+ever held by the client and is never written to the database or logs.
+
 ## Database (Prisma)
 
 Eventra uses [Prisma](https://www.prisma.io/) to talk to PostgreSQL.
@@ -188,7 +202,9 @@ and reports success. The database is left exactly as it found it.
 | --- | --- | --- | --- |
 | GET | `/health` | none | Uptime / smoke check |
 | POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |
-| POST | `/auth/login` | none | Body: `{ email, password }`. Returns `{ user, accessToken }`, or `401` with `"Invalid email or password."` |
+| POST | `/auth/login` | none | Body: `{ email, password }`. Returns `{ user, accessToken, refreshToken }`. |
+| POST | `/auth/refresh` | none (refresh token is the credential) | Body: `{ refreshToken }`. Returns a fresh `{ user, accessToken, refreshToken }`. Old refresh token is revoked. |
+| POST | `/auth/logout` | none (refresh token is the credential) | Body: `{ refreshToken }`. Returns `204`. Idempotent. |
 | GET | `/auth/me` | Bearer | Requires `Authorization: Bearer <accessToken>`. Returns the current user. |
 
 ## Branch model

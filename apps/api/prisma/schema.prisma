@@ -34,6 +34,19 @@ enum UserRole {
 }
 
 // ---------------------------------------------------------------------------
+// Refresh tokens
+// ---------------------------------------------------------------------------
+
+// Why a refresh token can be revoked, for audit and debugging. A single
+// enum column is more useful than a boolean: it lets us answer
+// "how many tokens were revoked because of suspected theft?" later.
+enum RefreshTokenRevokedReason {
+  ROTATED         // Normal rotation - old token replaced by a new one.
+  LOGOUT          // User explicitly logged out.
+  REUSE_DETECTED  // A revoked token was presented again -> entire family revoked.
+}
+
+// ---------------------------------------------------------------------------
 // User
 // ---------------------------------------------------------------------------
 
@@ -68,8 +81,61 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
+  // Reverse relation for the RefreshToken model below. When a user is
+  // deleted, their refresh tokens go with them (see onDelete: Cascade
+  // on the other side).
+  refreshTokens RefreshToken[]
+
   // Explicit table name. Postgres convention is lowercase plural;
   // the default would be a quoted "User" table, which is uglier and
   // trips up hand-written SQL.
   @@map("users")
+}
+
+// ---------------------------------------------------------------------------
+// RefreshToken
+// ---------------------------------------------------------------------------
+
+// A long-lived credential the client exchanges for a new access token
+// when the current one expires. Design notes:
+//
+//   - We store the SHA-256 HASH of the token, never the plaintext.
+//     If the database leaks, the stolen rows cannot be used to log in.
+//
+//   - `familyId` groups every token descended from one login. Rotation
+//     replaces the token but keeps the family. Reuse detection revokes
+//     the entire family at once.
+//
+//   - `revokedAt` is a nullable timestamp, not a boolean. A timestamp
+//     tells us *when* the revocation happened, which a boolean cannot.
+//
+//   - There is no `updatedAt`. Refresh tokens are never updated after
+//     creation except to set `revokedAt`, once.
+model RefreshToken {
+  id            String   @id @default(uuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // SHA-256 hex digest of the plaintext token. @unique so lookup is
+  // an index hit and duplicates are impossible at the DB level.
+  tokenHash     String   @unique
+
+  // Groups all rotated descendants of one login. Random UUID per login.
+  familyId      String
+
+  expiresAt     DateTime
+
+  // Null while active. Set exactly once, on rotation, logout, or reuse.
+  revokedAt     DateTime?
+  revokedReason RefreshTokenRevokedReason?
+
+  createdAt     DateTime @default(now())
+
+  // Indexes for the two queries we actually run:
+  //   - "revoke every active token in family X"      -> familyId
+  //   - "list a user's sessions" (future feature)    -> userId
+  // The tokenHash lookup uses the @unique index above.
+  @@index([familyId])
+  @@index([userId])
+  @@map("refresh_tokens")
 }
