@@ -144,14 +144,27 @@ echo "SELECT 1;" | pnpm --filter @eventra/api prisma:ping
 
 ### Adding a model
 
-Never hand-write large migrations. Add or edit models in
-`schema.prisma`, then run (from `apps/api`):
+Never hand-write migrations. Edit `schema.prisma`, then run (from
+the repo root):
 
 ```bash
-pnpm prisma:migrate dev --name add_something
+pnpm --filter @eventra/api prisma:migrate --name add_something
 ```
 
-Migrations live in `apps/api/prisma/migrations/` and are committed.
+Migrations live in `apps/api/prisma/migrations/` and are **committed**.
+They are the source of truth for what the database looks like in every
+environment — dev, CI, and production all run the same migration files.
+
+### Verifying the database works
+
+After a fresh clone, a schema change, or a suspicious error, run:
+
+```bash
+pnpm --filter @eventra/api prisma:smoke
+```
+
+It creates a temporary user, reads it back, updates it, deletes it,
+and reports success. The database is left exactly as it found it.
 
 ## Branch model
 

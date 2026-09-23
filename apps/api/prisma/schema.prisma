@@ -2,19 +2,6 @@
 //
 // This file describes the database structure. Prisma reads it to
 // generate a type-safe client and to run migrations.
-//
-// As of Phase 3 this file has NO MODELS - only the datasource and
-// generator. Models are added by the phase that first needs them:
-//   Phase 4  - User
-//   Phase 11 - Event, EventCategory
-//   Phase 33 - TicketType
-//   Phase 35 - Order, Payment
-//   Phase 42 - Ticket
-//   Phase 47 - Profile, Follow, FriendRequest, ...
-//   ...and so on, per section 33 of the spec.
-//
-// Keeping this file minimal until a model is needed avoids an
-// enormous unused schema.
 
 generator client {
   // Generates the TypeScript client that the API imports at runtime.
@@ -26,9 +13,63 @@ datasource db {
   // including the PostGIS extension used from Phase 21 onward.
   provider = "postgresql"
 
-  // The connection string. Its value is read from the DATABASE_URL
-  // environment variable. The `dotenv-cli` wrapper in the api
-  // package.json scripts loads the repo-root .env before running
-  // any Prisma command, so DATABASE_URL is always present.
+  // The connection string comes from the DATABASE_URL environment
+  // variable, loaded by the dotenv wrapper in package.json scripts
+  // (CLI) or by main.ts (runtime).
   url = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Roles
+// ---------------------------------------------------------------------------
+
+// Every user has exactly one role. `USER` is the safe default for a
+// fresh registration. Host capability is granted by an admin or by a
+// host-upgrade flow in a later phase; enforcement of these values
+// (route guards, @Roles decorator) is Phase 10.
+enum UserRole {
+  USER
+  HOST
+  ADMIN
+}
+
+// ---------------------------------------------------------------------------
+// User
+// ---------------------------------------------------------------------------
+
+// The authentication record for a person. Deliberately minimal:
+// profile data (display name, avatar, bio) lives in a separate
+// Profile model added in Phase 47, per section 33 of the spec.
+model User {
+  // UUID primary key. UUIDs avoid leaking user count and are safe
+  // to expose in URLs. Generated client-side by Prisma via `uuid()`.
+  id           String   @id @default(uuid())
+
+  // Login identifier. Lowercased before insert (Phase 6) so "A@x.com"
+  // and "a@x.com" cannot both exist. The @unique constraint is the
+  // database-level guarantee; application code must not rely on
+  // checking first (that's a race).
+  email        String   @unique
+
+  // The password hash, never the password itself. Hashing is added
+  // in Phase 6; Phase 9 hardens parameters and policy. The column
+  // name makes the contract explicit: whatever is stored here is a
+  // hash, and callers must never treat it as a plaintext password.
+  passwordHash String
+
+  // See UserRole above. Defaults to USER for every new registration.
+  role         UserRole @default(USER)
+
+  // Timestamps. Prisma manages both automatically:
+  //   createdAt: set once on insert.
+  //   updatedAt: refreshed on every update.
+  // Stored as UTC (Postgres `timestamptz`); display-side timezones
+  // are handled in the application layer, per section 43.
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Explicit table name. Postgres convention is lowercase plural;
+  // the default would be a quoted "User" table, which is uglier and
+  // trips up hand-written SQL.
+  @@map("users")
 }

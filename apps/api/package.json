@@ -8,13 +8,15 @@
     "build": "nest build",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
-    "postinstall": "node scripts/prisma-postinstall.mjs",
+    "postinstall": "prisma generate",
     "prisma:validate": "dotenv -e ../../.env -- prisma validate",
     "prisma:format": "prisma format",
     "prisma:generate": "dotenv -e ../../.env -- prisma generate",
+    "prisma:migrate": "dotenv -e ../../.env -- prisma migrate dev",
     "prisma:pull": "dotenv -e ../../.env -- prisma db pull",
     "prisma:ping": "dotenv -e ../../.env -- prisma db execute --stdin",
-    "prisma:studio": "dotenv -e ../../.env -- prisma studio"
+    "prisma:studio": "dotenv -e ../../.env -- prisma studio",
+    "prisma:smoke": "dotenv -e ../../.env -- node scripts/prisma-smoke.mjs"
   },
   "dependencies": {
     "@eventra/shared": "workspace:*",
