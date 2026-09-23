@@ -166,6 +166,13 @@ pnpm --filter @eventra/api prisma:smoke
 It creates a temporary user, reads it back, updates it, deletes it,
 and reports success. The database is left exactly as it found it.
 
+## API endpoints
+
+| Method | Path | Auth | Notes |
+| --- | --- | --- | --- |
+| GET | `/health` | none | Uptime / smoke check |
+| POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |
+
 ## Branch model
 
 | Branch | Purpose |
