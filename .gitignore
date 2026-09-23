@@ -26,6 +26,12 @@ dist/
 build/
 *.tsbuildinfo
 
+# ---------- Next.js ----------
+# Local environment files for the web app (real ones are secrets).
+apps/web/.env
+apps/web/.env.local
+apps/web/.env.*.local
+
 # ---------- Test output ----------
 coverage/
 

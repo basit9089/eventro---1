@@ -1,0 +1,3 @@
+/* Single Tailwind entry point for the whole app.
+   A later phase will add design tokens here; for now this is enough. */
+@import 'tailwindcss';
