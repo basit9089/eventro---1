@@ -1,0 +1,75 @@
+# Continuous integration for Eventra.
+#
+# What this workflow guarantees:
+#   - Every PR into develop/main is linted, formatted, and type-checked.
+#   - A broken PR cannot merge without a human noticing.
+#
+# What it deliberately does NOT do yet:
+#   - Run tests  (arrives when the first real test does)
+#   - Build apps (a phase will add this when a build becomes meaningful)
+#   - Deploy     (that is the deployment phase)
+#
+# See the Eventra spec's branch model and CI policy section.
+
+name: CI
+
+# Run on PRs targeting the integration and production branches,
+# and on pushes to those branches (so merges are also verified).
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+
+# If a new commit lands on the same branch while a run is in flight,
+# cancel the older run. Saves minutes and avoids stale results.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, format, typecheck
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Get the code.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Install pnpm. The action reads `packageManager` from the
+      #    root package.json, so the version is pinned in one place
+      #    (the repo, not the workflow file).
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      # 3. Install Node. Version comes from .nvmrc so CI and local
+      #    dev use the same runtime. Caching keyed on pnpm-lock.yaml
+      #    makes repeat runs fast.
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      # 4. Install dependencies. --frozen-lockfile makes the install
+      #    fail if package.json and pnpm-lock.yaml disagree, which is
+      #    exactly the kind of drift we want caught in review.
+      #    This step also triggers @eventra/shared's `prepare` script,
+      #    so shared/dist is built and available to the typecheck step.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 5. Lint the whole monorepo (root, web, api, shared).
+      - name: Lint
+        run: pnpm lint
+
+      # 6. Check formatting. Catches "I forgot to run pnpm format"
+      #    without rewriting files in CI - CI must be read-only.
+      - name: Check formatting
+        run: pnpm format:check
+
+      # 7. Type-check every workspace package that defines a
+      #    `typecheck` script (web, api, shared).
+      - name: Type-check
+        run: pnpm typecheck

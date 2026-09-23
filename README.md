@@ -57,6 +57,30 @@ cp .env.example .env
 - Never put a real secret in a source file, and never expose a secret
   key to the frontend.
 
+## Continuous integration
+
+Every pull request into `develop` or `main` runs the workflow in
+`.github/workflows/ci.yml`. It installs dependencies with a frozen
+lockfile, then runs:
+
+- `pnpm lint`
+- `pnpm format:check`
+- `pnpm typecheck`
+
+All three must pass before a PR is mergeable (enforced by branch
+protection — see the repo's Settings → Branches).
+
+To reproduce CI locally before pushing:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm lint
+pnpm format:check
+pnpm typecheck
+```
+
+If `format:check` fails, run `pnpm format` and commit the result.
+
 ## Branch model
 
 | Branch | Purpose |
