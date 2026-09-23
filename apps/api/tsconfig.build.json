@@ -1,0 +1,6 @@
+{
+  // Used only by `nest build`. Excludes test files and build output
+  // so the shipped bundle contains production code only.
+  "extends": "./tsconfig.json",
+  "exclude": ["node_modules", "dist", "**/*.spec.ts", "**/*.e2e-spec.ts"]
+}

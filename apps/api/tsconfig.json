@@ -1,0 +1,30 @@
+{
+  // Extends the shared strictness from the repo root and adds the
+  // settings NestJS itself requires (decorators, CommonJS output).
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "sourceMap": true,
+    "declaration": false,
+    "removeComments": false,
+    "incremental": true,
+    // NestJS relies on decorator metadata at runtime.
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    // `useDefineForClassFields: false` keeps class fields behaving the
+    // way NestJS's dependency injection expects.
+    "useDefineForClassFields": false,
+    // `verbatimModuleSyntax` (from the base) would forbid ESM import/export
+    // syntax in a CommonJS module, so it is disabled here. The compiled
+    // output is CommonJS; keep type-only imports as `import type`.
+    "verbatimModuleSyntax": false,
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}
