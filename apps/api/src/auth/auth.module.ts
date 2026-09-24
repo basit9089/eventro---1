@@ -4,13 +4,8 @@ import { JwtModule } from '@nestjs/jwt';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
+import { PasswordService } from './password/password.service';
 
-/**
- * Known weak secrets that must never be accepted as a JWT signing
- * key. These are the placeholder strings from .env.example and
- * common copy-paste defaults. Booting with one of them would mean
- * every token is trivially forgeable, so we fail loudly instead.
- */
 const WEAK_JWT_SECRETS = new Set(['jwt secret', 'secret', 'changeme', '']);
 
 @Module({
@@ -36,7 +31,7 @@ const WEAK_JWT_SECRETS = new Set(['jwt secret', 'secret', 'changeme', '']);
           signOptions: {
             // Short-lived access token. 15 minutes is long enough for
             // a browsing session and short enough that a leaked token
-            // is soon worthless. Refresh tokens arrive in Phase 8b.
+            // is soon worthless.
             expiresIn: '15m',
           },
         };
@@ -44,9 +39,9 @@ const WEAK_JWT_SECRETS = new Set(['jwt secret', 'secret', 'changeme', '']);
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtAuthGuard],
-  // Exported so future feature modules can apply JwtAuthGuard to
-  // their own controllers without re-importing JwtModule.
-  exports: [AuthService, JwtAuthGuard],
+  providers: [AuthService, PasswordService, JwtAuthGuard],
+  // Exported so future feature modules (profile, admin user management)
+  // can reuse password hashing without re-implementing bcrypt calls.
+  exports: [AuthService, PasswordService, JwtAuthGuard],
 })
 export class AuthModule {}

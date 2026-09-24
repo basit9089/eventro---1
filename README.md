@@ -141,6 +141,29 @@ forced to log in again; only the real user can.
 Refresh tokens are stored as SHA-256 hashes. The plaintext is only
 ever held by the client and is never written to the database or logs.
 
+### Password policy
+
+Passwords are hashed with **bcrypt at cost 12**. The policy is:
+
+- At least **8 characters**.
+- At most **72 characters** (bcrypt truncates beyond this — a longer
+  password would silently be treated as its first 72 bytes).
+- **Not on the common-password blocklist.** The list lives in
+  `apps/api/src/auth/password/common-passwords.ts` and includes the
+  well-known offenders (`password123`, `qwerty`, `12345678`, ...).
+  The check is case-insensitive and strips trailing digits, so
+  `Password123` is caught too.
+- **No complexity rules** (no "must contain an uppercase letter and a
+  symbol"). NIST SP 800-63B recommends against them: they push users
+  toward predictable patterns like `Password1!` without meaningfully
+  increasing entropy.
+
+**Rehash-on-login.** If the bcrypt cost in `BCRYPT_ROUNDS` is raised
+in a future phase, existing users keep logging in with their old
+hashes. On their next successful login, the hash is silently rehashed
+with the new cost and the row is updated. No password reset is
+required, and no user sees a difference.
+
 ## Database (Prisma)
 
 Eventra uses [Prisma](https://www.prisma.io/) to talk to PostgreSQL.

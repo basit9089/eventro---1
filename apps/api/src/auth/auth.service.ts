@@ -12,25 +12,14 @@ import {
   RefreshTokenRevokedReason,
   type UserRole,
 } from '@prisma/client';
-import * as bcrypt from 'bcrypt';
 
 import { PrismaService } from '../prisma/prisma.service';
 import type { LoginDto } from './dto/login.dto';
 import type { RefreshTokenDto } from './dto/refresh.dto';
 import type { RegisterDto } from './dto/register.dto';
+import { PasswordService } from './password/password.service';
 
-const BCRYPT_ROUNDS = 12;
-
-// Fixed, public, non-credential bcrypt hash for login timing
-// equalisation. See Phase 7/8a for reasoning.
-const DUMMY_HASH_FOR_TIMING =
-  '$2b$12$C6UzMDM.H6dfI/f/IKcEeO7ZB.eBfLxbLxfLO/1Ar/1nW0tUq5jfa';
-
-// Refresh token lifetime: 7 days. Long enough that a user is not
-// forced to re-authenticate weekly, short enough that a stolen token
-// has a bounded window. Rotation (below) makes the real exposure
-// window much shorter than this - the next legitimate refresh kills
-// any stolen sibling.
+// Refresh token lifetime: 7 days. See Phase 8b.
 const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface PublicUser {
@@ -59,11 +48,17 @@ export class AuthService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
+    private readonly passwords: PasswordService,
   ) {}
 
   async register(dto: RegisterDto): Promise<PublicUser> {
     const email = dto.email.trim().toLowerCase();
-    const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
+
+    // The common-password check is enforced by the DTO decorator
+    // (@IsNotCommonPassword), so by the time execution reaches here
+    // the password has already been deemed acceptable. The service
+    // only does the expensive part: hashing.
+    const passwordHash = await this.passwords.hash(dto.password);
 
     try {
       return await this.prisma.user.create({
@@ -95,19 +90,34 @@ export class AuthService {
       },
     });
 
+    // User not found: spend the same CPU as a real verify, then fail
+    // with the same generic message as a wrong password.
     if (!user) {
-      await bcrypt.compare(dto.password, DUMMY_HASH_FOR_TIMING);
+      await this.passwords.verifyDummy(dto.password);
       this.logger.warn(`Login failed: invalid credentials.`);
       throw new UnauthorizedException('Invalid email or password.');
     }
 
-    const passwordMatches = await bcrypt.compare(
+    const passwordMatches = await this.passwords.verify(
       dto.password,
       user.passwordHash,
     );
     if (!passwordMatches) {
       this.logger.warn(`Login failed: invalid credentials.`);
       throw new UnauthorizedException('Invalid email or password.');
+    }
+
+    // Rehash-on-login: if the stored hash uses an older bcrypt cost
+    // than the current setting, upgrade it now, while we are certain
+    // the user knows the password. This is what lets BCRYPT_ROUNDS be
+    // raised in a future phase without forcing every user to reset.
+    //
+    // Deliberately not awaited from the caller's perspective: if the
+    // update fails (transient DB issue, etc.), the login still
+    // succeeds and the next login will retry. Rehashing is an
+    // optimisation, not a correctness requirement.
+    if (this.passwords.needsRehash(user.passwordHash)) {
+      this.scheduleRehash(user.id, dto.password);
     }
 
     const publicUser: PublicUser = {
@@ -117,28 +127,10 @@ export class AuthService {
       createdAt: user.createdAt,
     };
 
-    // A fresh login starts a fresh token family. This is a new
-    // session, distinct from any other browser/tab/device the same
-    // user may already be logged in on.
     const familyId = randomUUID();
-
     return this.issueTokenPair(publicUser, familyId);
   }
 
-  /**
-   * Exchange a valid refresh token for a new pair.
-   *
-   * Rotation and reuse detection:
-   *   1. Find the token by hash. Not found -> 401.
-   *   2. If already revoked -> REUSE. Revoke the whole family. 401.
-   *   3. If expired -> 401.
-   *   4. Atomically revoke it. If the update loses a race -> REUSE.
-   *   5. Issue a new access token + a new refresh token in the
-   *      SAME family.
-   *
-   * Step 4 is what makes rotation safe under concurrent requests.
-   * See the explanation for the READ COMMITTED semantics.
-   */
   async refresh(dto: RefreshTokenDto): Promise<RefreshResult> {
     const tokenHash = this.hashRefreshToken(dto.refreshToken);
 
@@ -151,16 +143,11 @@ export class AuthService {
       },
     });
 
-    // Case 1: unknown token. Same generic error as every other failure.
     if (!stored) {
       this.logger.warn('Refresh failed: unknown token.');
       throw new UnauthorizedException('Invalid refresh token.');
     }
 
-    // Case 2: revoked token -> REUSE. This is the interesting case.
-    // A revoked token should never be presented again: the client
-    // that received it either rotated (got a new one) or logged out.
-    // Presenting it now means someone replayed an old value.
     if (stored.revokedAt !== null) {
       await this.revokeFamily(
         stored.familyId,
@@ -170,10 +157,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token.');
     }
 
-    // Case 3: expired.
     if (stored.expiresAt < new Date()) {
-      // Mark it revoked so the row reflects reality. Not strictly
-      // necessary, but keeps the table honest for future audits.
       await this.prisma.refreshToken.update({
         where: { id: stored.id },
         data: {
@@ -185,9 +169,6 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token.');
     }
 
-    // Case 4: atomic rotate. updateMany only touches rows where
-    // revokedAt is still null. Two concurrent requests with the same
-    // token: exactly one wins, the other sees count === 0.
     const rotate = await this.prisma.refreshToken.updateMany({
       where: { id: stored.id, revokedAt: null },
       data: {
@@ -197,8 +178,6 @@ export class AuthService {
     });
 
     if (rotate.count === 0) {
-      // Lost the race. Treat as reuse - someone else (or an attacker)
-      // just used this exact token. Revoke the family and fail.
       await this.revokeFamily(
         stored.familyId,
         RefreshTokenRevokedReason.REUSE_DETECTED,
@@ -207,7 +186,6 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token.');
     }
 
-    // Case 5: issue a new pair in the same family.
     const publicUser: PublicUser = {
       id: stored.user.id,
       email: stored.user.email,
@@ -218,14 +196,6 @@ export class AuthService {
     return this.issueTokenPair(publicUser, stored.familyId);
   }
 
-  /**
-   * Revoke the presented refresh token.
-   *
-   * Idempotent: logging out with an already-revoked or unknown token
-   * succeeds silently. The client is trying to invalidate a session
-   * it may no longer have the current token for; refusing would only
-   * frustrate them without a security benefit.
-   */
   async logout(dto: RefreshTokenDto): Promise<void> {
     const tokenHash = this.hashRefreshToken(dto.refreshToken);
 
@@ -235,7 +205,6 @@ export class AuthService {
     });
 
     if (!stored || stored.revokedAt !== null) {
-      // Unknown or already dead. Nothing to do.
       return;
     }
 
@@ -266,12 +235,31 @@ export class AuthService {
   // -------------------------------------------------------------------------
 
   /**
-   * Create an access token + refresh token pair.
+   * Fire-and-forget bcrypt rehash + DB update.
    *
-   * The access token is a JWT signed with JWT_SECRET.
-   * The refresh token is an opaque random string, stored as a hash.
-   * They look completely different, on purpose.
+   * Deliberately not awaited by the caller: the login response should
+   * not be delayed by a hash+write that the user did not ask for. The
+   * only observable failure mode is a stale hash on the row, which the
+   * next login will retry.
    */
+  private scheduleRehash(userId: string, plaintext: string): void {
+    void (async () => {
+      try {
+        const newHash = await this.passwords.hash(plaintext);
+        await this.prisma.user.update({
+          where: { id: userId },
+          data: { passwordHash: newHash },
+        });
+        this.logger.log(`Rehashed password for user ${userId}.`);
+      } catch (error) {
+        // Swallow. Next login will retry; not a security issue.
+        this.logger.warn(
+          `Failed to rehash password for user ${userId}: ${String(error)}`,
+        );
+      }
+    })();
+  }
+
   private async issueTokenPair(
     user: PublicUser,
     familyId: string,
@@ -282,8 +270,6 @@ export class AuthService {
       role: user.role,
     });
 
-    // 512 bits of randomness, base64url-encoded (86 chars, no padding).
-    // crypto.randomBytes is a CSPRNG - never Math.random for tokens.
     const plaintextRefreshToken = randomBytes(64).toString('base64url');
 
     await this.prisma.refreshToken.create({
@@ -298,14 +284,6 @@ export class AuthService {
     return { user, accessToken, refreshToken: plaintextRefreshToken };
   }
 
-  /**
-   * Revoke every still-active token in a family.
-   *
-   * Used when reuse is detected: it invalidates the legitimate
-   * client's current token too, forcing both the attacker and the
-   * real user to re-authenticate. Only the real user can succeed at
-   * that, so the attacker is locked out.
-   */
   private async revokeFamily(
     familyId: string,
     reason: RefreshTokenRevokedReason,
@@ -316,22 +294,6 @@ export class AuthService {
     });
   }
 
-  /**
-   * SHA-256 hex digest of a refresh token.
-   *
-   * Why SHA-256 and NOT bcrypt, unlike passwords:
-   *
-   *   - A refresh token is 512 bits of uniform randomness. There is
-   *     no "weak" token to protect against guessing - the entire
-   *     input space is unguessable by construction.
-   *   - bcrypt exists to slow down brute-force attacks on *low-entropy*
-   *     inputs like human passwords. It offers no benefit on a
-   *     512-bit random string, and it makes every /auth/refresh call
-   *     cost ~250ms of CPU.
-   *   - SHA-256 is fast, deterministic, and irreversible given the
-   *     input space. It is the correct tool for hashing a high-entropy
-   *     credential.
-   */
   private hashRefreshToken(plaintext: string): string {
     return createHash('sha256').update(plaintext).digest('hex');
   }
