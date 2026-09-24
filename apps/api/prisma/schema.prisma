@@ -248,6 +248,22 @@ model Event {
   // Free-form rules ("No outside food. Doors close at 22:00.").
   rules        String?
 
+  // Full-text search vector. Generated from title and description
+  // by the database itself (see the migration for the exact
+  // expression). Weighted so a title match ranks higher than a
+  // description match - not used for sorting yet, but already
+  // correct for when Phase 23 adds a relevance sort option.
+  //
+  // Marked `Unsupported` because Prisma does not have a native
+  // tsvector type. Prisma will not select this column in any
+  // findMany/findUnique, which is exactly what we want - the column
+  // is only meaningful inside the raw search query.
+  //
+  // `?` is required by Prisma for Unsupported fields even though the
+  // actual column is non-nullable (it is `GENERATED ALWAYS AS
+  // ... STORED`).
+  searchVector Unsupported("tsvector")?
+
   // ---- Timestamps ------------------------------------------------------
 
   createdAt    DateTime @default(now())
@@ -269,6 +285,11 @@ model Event {
   // by startAt. Column order matters: the enum filters first
   // (they eliminate most rows), then the range/sort column.
   @@index([status, visibility, startAt])
+
+  // GIN index on searchVector. This is what makes `searchVector @@
+  // websearch_to_tsquery(...)` fast - without it, every search
+  // would be a sequential scan.
+  @@index([searchVector], type: Gin)
 
   @@map("events")
 }

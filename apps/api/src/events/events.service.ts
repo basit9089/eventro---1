@@ -182,27 +182,39 @@ export class EventsService {
   constructor(private readonly prisma: PrismaService) {}
 
   // -------------------------------------------------------------------------
-  // List (Phase 17)
+  // List (Phase 17, search in Phase 18)
   // -------------------------------------------------------------------------
 
   /**
    * Paginated public discovery list.
    *
-   * Returns published public events whose end time is still in the
-   * future, ordered by start time ascending. Uses keyset (cursor)
-   * pagination on the composite sort key `(startAt, id)`.
+   * Two code paths:
+   *   - No `q` (or empty after trim):  the Phase 17 Prisma-native path.
+   *   - `q` present:                    a raw tsvector search path.
    *
-   * "Still in the future" means `endAt > now`, not `startAt > now`.
-   * An event that started 15 minutes ago and runs for three hours is
-   * still attendable; hiding it the instant its start time passes
-   * would be surprising to a user browsing at 20:15 for something to
-   * do at 20:30. If the product ever wants a stricter definition,
-   * the change is one line.
+   * Both paths return the same shape, use the same cursor format, and
+   * apply the same visibility / future-date filters. The only
+   * difference is how rows are selected.
    */
   async list(query: ListEventsQueryDto): Promise<EventListResponse> {
     const limit = Math.min(query.limit ?? DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
     const cursor = query.cursor ? this.decodeCursor(query.cursor) : null;
+    const q = query.q?.trim();
 
+    if (q && q.length > 0) {
+      return this.listWithSearch(q, limit, cursor);
+    }
+    return this.listWithoutSearch(limit, cursor);
+  }
+
+  /**
+   * Discovery list with no search term. Straight Prisma query.
+   * This is the Phase 17 code, unchanged.
+   */
+  private async listWithoutSearch(
+    limit: number,
+    cursor: { startAt: Date; id: string } | null,
+  ): Promise<EventListResponse> {
     // Build the where clause by ANDing three things:
     //   1. The discovery visibility rule (from Phase 15).
     //   2. The "not yet ended" filter.
@@ -243,6 +255,76 @@ export class EventsService {
 
     return {
       items: page.map((row) => this.toSummary(row)),
+      nextCursor: hasMore && lastRow ? this.encodeCursor(lastRow) : null,
+    };
+  }
+
+  /**
+   * Discovery list restricted by a full-text search term.
+   *
+   * Why a raw query: Prisma's query builder cannot express
+   * `searchVector @@ websearch_to_tsquery(...)`. The tagged template
+   * form of `$queryRaw` parameterizes every value, so the input `q`
+   * is not at risk of SQL injection.
+   *
+   * The flow:
+   *   1. Raw SELECT of `(id, startAt)` for matching rows, applying
+   *      visibility, future-date, and cursor filters, ordered by the
+   *      same `(startAt, id)` key as the non-search path, and
+   *      LIMIT ${limit + 1}.
+   *   2. Prisma findMany on those ids to hydrate relations and build
+   *      the full EventSummary objects.
+   *
+   * Step 1 is the expensive one; it uses the GIN index on
+   * searchVector. Step 2 is a cheap primary-key lookup on a small
+   * set of ids.
+   */
+  private async listWithSearch(
+    q: string,
+    limit: number,
+    cursor: { startAt: Date; id: string } | null,
+  ): Promise<EventListResponse> {
+    // The cursor fragment is a SQL fragment, not a value. Prisma
+    // interpolates it as raw SQL but parameterizes any values inside
+    // it (${cursor.startAt} and ${cursor.id} below are parameterized).
+    const cursorFragment = cursor
+      ? Prisma.sql`AND ("startAt" > ${cursor.startAt} OR ("startAt" = ${cursor.startAt} AND "id" > ${cursor.id}))`
+      : Prisma.empty;
+
+    const idRows = await this.prisma.$queryRaw<{ id: string; startAt: Date }[]>`
+      SELECT "id", "startAt" FROM "events"
+      WHERE "searchVector" @@ websearch_to_tsquery('english', ${q})
+        AND "status" = 'PUBLISHED'::"EventStatus"
+        AND "visibility" = 'PUBLIC'::"EventVisibility"
+        AND "endAt" > now()
+        ${cursorFragment}
+      ORDER BY "startAt" ASC, "id" ASC
+      LIMIT ${limit + 1}
+    `;
+
+    const hasMore = idRows.length > limit;
+    const pageRows = hasMore ? idRows.slice(0, limit) : idRows;
+
+    if (pageRows.length === 0) {
+      return { items: [], nextCursor: null };
+    }
+
+    const events = await this.prisma.event.findMany({
+      where: { id: { in: pageRows.map((r) => r.id) } },
+      // Same order as the raw query, so the hydrated array is in the
+      // same sequence as the ids we selected.
+      orderBy: [{ startAt: 'asc' }, { id: 'asc' }],
+      include: EVENT_INCLUDE,
+    });
+
+    // Build the cursor from the last raw row, not from the last
+    // hydrated event: a race with a concurrent delete could make the
+    // two diverge, and the raw row is the authoritative position in
+    // the underlying sort order.
+    const lastRow = pageRows[pageRows.length - 1];
+
+    return {
+      items: events.map((e) => this.toSummary(e)),
       nextCursor: hasMore && lastRow ? this.encodeCursor(lastRow) : null,
     };
   }

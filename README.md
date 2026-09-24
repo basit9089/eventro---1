@@ -344,6 +344,36 @@ for a single event). It omits `description`, `rules`, `minimumAge`,
 timestamps, and viewer context — none of which a card needs, and all
 of which would make a single list response many times larger.
 
+### Search
+
+Pass `?q=<terms>` to search the discovery list. Powered by PostgreSQL
+full-text search on a weighted `tsvector` column (`title` weight A,
+`description` weight B) with a GIN index for speed.
+
+The query language is Postgres's `websearch_to_tsquery`, which
+understands:
+
+```text
+afrobeats lagos       both terms must appear (AND)
+"live band"           exact phrase
+afrobeats -cover      afrobeats, but exclude "cover"
+afrobeats or amapiano either term
+```
+
+Search is a **filter**, not a sort. Results are returned in the same
+`(startAt, id)` order as the unfiltered discovery list, so a search
+for "afrobeats" shows the soonest upcoming afrobeats events first.
+Relevance-ranked results are a possible future option (`sort=relevance`),
+not the current behaviour.
+
+Search composes with cursor pagination. The cursor is the same format
+as the non-search case, so a client can page through search results
+exactly as it pages through the discovery list. When the search term
+changes, discard the cursor.
+
+An empty or whitespace-only `q` is treated as "no search" — the
+request returns the normal discovery list.
+
 ### Viewer context
 
 Every `EventResponse` includes a `viewer` object:
@@ -383,7 +413,7 @@ Used by the "Newest" sort in Phase 23 and by any UI that shows
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | GET | `/health` | none | Uptime / smoke check. Marked `@Public()`. |
-| GET | `/events` | none | Public discovery list. Query: `limit` (1–50, default 20), `cursor` (from a previous `nextCursor`). Returns `{ items, nextCursor }`. |
+| GET | `/events` | none | Public discovery list. Query: `limit` (1–50, default 20), `cursor`, `q` (full-text search). Returns `{ items, nextCursor }`. |
 | POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |
 | POST | `/auth/login` | none | Body: `{ email, password }`. Returns `{ user, accessToken, refreshToken }`. |
 | POST | `/auth/refresh` | none | Body: `{ refreshToken }`. Returns a fresh `{ user, accessToken, refreshToken }`. |
