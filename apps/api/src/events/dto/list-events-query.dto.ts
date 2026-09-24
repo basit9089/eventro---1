@@ -2,6 +2,8 @@ import { Type, Transform } from 'class-transformer';
 import {
   IsISO8601,
   IsInt,
+  IsLatitude,
+  IsLongitude,
   IsOptional,
   IsString,
   Max,
@@ -11,14 +13,27 @@ import {
 
 export const MAX_LIST_LIMIT = 50;
 
+/**
+ * Radius bounds in metres. A caller that omits `radius` gets the
+ * default; one that supplies a value gets validation.
+ *
+ * The default (50 km) covers a metro area. The cap (500 km) is a
+ * safety net: beyond that, "nearby" is meaningless and the query
+ * would degenerate into a full-table scan returning most of the
+ * platform. Both are product constants, not implementation details,
+ * so they live next to the DTO they parameterize.
+ */
+export const DEFAULT_NEARBY_RADIUS_METERS = 50_000;
+export const MAX_NEARBY_RADIUS_METERS = 500_000;
+
 const trimString = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
 
 /**
  * Query parameters for GET /events.
  *
- * All filters (q, category, tag, from, to) compose as AND. An event
- * must match every supplied filter to be returned.
+ * All filters (q, category, tag, from, to, lat, lng, radius) compose
+ * as AND. An event must match every supplied filter to be returned.
  */
 export class ListEventsQueryDto {
   @IsOptional()
@@ -107,4 +122,41 @@ export class ListEventsQueryDto {
   @Transform(trimString)
   @IsISO8601()
   to?: string;
+
+  /**
+   * Reference latitude for a "nearby" query. WGS84, decimal degrees.
+   *
+   * MUST be supplied together with `lng`. Supplying one without the
+   * other returns 400 - the service checks this in resolveFilters,
+   * because class-validator has no clean way to express a mutual
+   * dependency between two optional fields.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsLatitude()
+  lat?: number;
+
+  /**
+   * Reference longitude. See `lat`.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsLongitude()
+  lng?: number;
+
+  /**
+   * Radius in metres. Only meaningful when `lat` and `lng` are
+   * supplied; supplying it alone returns 400.
+   *
+   * The 100 m lower bound is arbitrary but sensible: a caller asking
+   * for events within 50 m of a point is almost certainly testing,
+   * and the constraint keeps a pathological tiny value from being a
+   * slow path (PostGIS still has to traverse the index).
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(100)
+  @Max(MAX_NEARBY_RADIUS_METERS)
+  radius?: number;
 }

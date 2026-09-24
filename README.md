@@ -416,6 +416,8 @@ as AND — an event must match every filter supplied.
 | `tag` | `?tag=afrobeats` | Membership in `events.tags`. Case-insensitive (tags are stored lowercase). **Unknown tags return an empty list.** |
 | `from` | `?from=2026-10-01` | Events whose **start time** is on or after this instant (inclusive). |
 | `to` | `?to=2026-11-01` | Events whose **start time** is on or before this instant (inclusive). |
+| `lat` + `lng` | `?lat=6.4281&lng=3.4219` | Restricts to events within `radius` metres of the point. Both must be supplied together. |
+| `radius` | `?lat=6.4281&lng=3.4219&radius=5000` | Radius in metres. Default 50000, max 500000. Requires `lat`/`lng`. |
 
 Examples:
 
@@ -447,6 +449,43 @@ curl 'http://localhost:3001/events?category=concerts&tag=live&q=jazz&from=2026-1
 
 Filters compose with cursor pagination. When any filter changes,
 discard the cursor.
+
+### Nearby events
+
+Pass `?lat=` and `?lng=` (WGS84 decimal degrees) to restrict results
+to events within a radius of that point. `?radius=` is in **metres**
+and defaults to 50 000 (50 km); the maximum is 500 000 (500 km).
+
+```bash
+# Events within 5 km of downtown Lagos.
+curl 'http://localhost:3001/events?lat=6.4281&lng=3.4219&radius=5000'
+
+# Combine with other filters.
+curl 'http://localhost:3001/events?lat=6.4281&lng=3.4219&radius=10000&category=parties&from=2026-10-01'
+```
+
+**Validation rules**
+
+- `lat` and `lng` must be supplied together. Sending one alone returns `400 lat and lng must be provided together.`
+- `radius` requires `lat`/`lng`. Sending it alone returns `400 radius requires lat and lng.`
+- Coordinates are validated against the standard latitude (-90..90) and longitude (-180..180) ranges.
+
+**Behaviour**
+
+- Filtering is by straight-line distance on the WGS84 ellipsoid,
+  computed by PostGIS `ST_DWithin` (GiST-accelerated).
+- Events without coordinates (`location IS NULL`) are excluded.
+- **Sort order is unchanged**: `startAt, id` ascending. Nearby is a
+  *filter*, not a sort. Callers who want nearest-first sort will use
+  `?sort=distance` in Phase 23.
+- The **`EventSummary` response includes `distanceMeters`** when
+  lat/lng were supplied, and `null` otherwise. The value is the
+  straight-line distance from the reference point to the event, in
+  metres, on the same ellipsoid PostGIS uses for filtering.
+
+Filters compose with cursor pagination as with every other filter.
+When lat, lng, radius, or any other filter changes, discard the
+cursor.
 
 ### Deferred: free/paid and price range filters
 
@@ -528,7 +567,7 @@ Used by the "Newest" sort in Phase 23 and by any UI that shows
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | GET | `/health` | none | Uptime / smoke check. Marked `@Public()`. |
-| GET | `/events` | none | Public discovery list. Query: `limit`, `cursor`, `q`, `category`, `tag`, `from`, `to`. Returns `{ items, nextCursor }`. |
+| GET | `/events` | none | Public discovery list. Query: `limit`, `cursor`, `q`, `category`, `tag`, `from`, `to`, `lat`, `lng`, `radius`. Returns `{ items, nextCursor }`. |
 | GET | `/categories` | none | List of event categories, in sort order. |
 | GET | `/tags` | none | Top 100 tags used by live public events, with counts. |
 | POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |

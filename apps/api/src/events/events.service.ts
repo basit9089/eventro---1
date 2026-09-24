@@ -23,6 +23,7 @@ import {
 } from './event-visibility.policy';
 import type { CreateEventDto } from './dto/create-event.dto';
 import {
+  DEFAULT_NEARBY_RADIUS_METERS,
   ListEventsQueryDto,
   MAX_LIST_LIMIT,
 } from './dto/list-events-query.dto';
@@ -144,6 +145,18 @@ export interface EventSummary {
   venueName: string | null;
   category: EventCategorySummary;
   host: EventHostSummary;
+
+  /**
+   * Straight-line distance from the query's reference point, in
+   * metres, computed on the WGS84 ellipsoid.
+   *
+   * `null` when the query did not include `lat`/`lng`. Never
+   * `null` and never `0` when it did - the reference point is a
+   * location, and events are filtered to within the radius, so an
+   * event at the exact reference point would return a value very
+   * close to zero but not exactly zero.
+   */
+  distanceMeters: number | null;
 }
 
 /**
@@ -171,7 +184,7 @@ export interface EventListResponse {
  *   Adding two more positional parameters would make the call sites
  *   hard to read and easy to get wrong. A single object is also
  *   what the two internal paths (`listWithoutSearch`,
- *   `listWithSearch`) will grow into as more filters are added.
+ *   `listWithRawSql`) will grow into as more filters are added.
  *
  * All fields are optional. Absent means "no constraint".
  */
@@ -181,6 +194,17 @@ interface DiscoveryFilters {
   // Bounds on the event's startAt (inclusive). See the DTO.
   from?: Date;
   to?: Date;
+
+  /**
+   * "Nearby" filter. When present, restricts results to events whose
+   * location is within radiusMeters of (lat, lng). Rows with a NULL
+   * location are excluded by the underlying spatial predicate.
+   */
+  near?: {
+    lat: number;
+    lng: number;
+    radiusMeters: number;
+  };
 }
 
 type EventWithRelations = Prisma.EventGetPayload<{
@@ -202,7 +226,7 @@ export class EventsService {
   constructor(private readonly prisma: PrismaService) {}
 
   // -------------------------------------------------------------------------
-  // List (Phase 17, search in Phase 18)
+  // List (Phase 17, search in Phase 18, nearby in Phase 22)
   // -------------------------------------------------------------------------
 
   /**
@@ -218,8 +242,18 @@ export class EventsService {
     const q = query.q?.trim();
     const filters = await this.resolveFilters(query);
 
-    if (q && q.length > 0) {
-      return this.listWithSearch(q, limit, cursor, filters);
+    // Three code paths:
+    //   - No search, no spatial:  pure Prisma, one round trip.
+    //   - Search or spatial:      raw SQL for the id set, then
+    //                             Prisma hydration. The raw path is
+    //                             necessary because Prisma's query
+    //                             builder cannot express either
+    //                             `searchVector @@ tsquery` or
+    //                             `ST_DWithin(location, ...)`.
+    const needsRawPath = (q && q.length > 0) || filters.near !== undefined;
+
+    if (needsRawPath) {
+      return this.listWithRawSql(q ?? '', limit, cursor, filters);
     }
     return this.listWithoutSearch(limit, cursor, filters);
   }
@@ -279,6 +313,31 @@ export class EventsService {
       throw new BadRequestException('from must not be after to.');
     }
 
+    // Spatial filter: lat and lng must be supplied together.
+    // class-validator cannot express "both or neither" across two
+    // optional fields cleanly, so it is checked here.
+    const hasLat = query.lat !== undefined;
+    const hasLng = query.lng !== undefined;
+    const hasRadius = query.radius !== undefined;
+
+    if (hasLat !== hasLng) {
+      throw new BadRequestException('lat and lng must be provided together.');
+    }
+
+    if (hasLat && hasLng) {
+      // At this point both are defined; TypeScript needs the guard.
+      // The DTO's @IsLatitude/@IsLongitude already bounded the range.
+      filters.near = {
+        lat: query.lat as number,
+        lng: query.lng as number,
+        radiusMeters: query.radius ?? DEFAULT_NEARBY_RADIUS_METERS,
+      };
+    } else if (hasRadius) {
+      // radius without lat/lng has no meaning. Silently ignoring it
+      // would hide a client bug; returning 400 surfaces it.
+      throw new BadRequestException('radius requires lat and lng.');
+    }
+
     return filters;
   }
 
@@ -329,30 +388,43 @@ export class EventsService {
     const lastRow = page[page.length - 1];
 
     return {
-      items: page.map((row) => this.toSummary(row)),
+      items: page.map((row) => this.toSummary(row, null)),
       nextCursor: hasMore && lastRow ? this.encodeCursor(lastRow) : null,
     };
   }
 
   /**
-   * Discovery list restricted by a full-text search term, optionally
-   * combined with category, tag, and date-range filters.
+   * The raw-SQL path. Handles any combination of full-text search
+   * and/or spatial filter. When both are absent, this method is not
+   * called (see list()).
    *
-   * The raw query selects ids only; Prisma hydrates the rows. See
-   * Phase 18 for the full reasoning on this split.
+   * Structure:
+   *   1. Raw SELECT of `(id, startAt, distance_m)` for the matching
+   *      rows, applying every active filter and the cursor.
+   *   2. Prisma findMany on those ids to hydrate relations and
+   *      build the full EventSummary objects.
    *
-   * Category, tag, and the date bounds are applied inside the raw SQL
-   * because all are cheap equality/containment/range predicates that
-   * the query planner can combine with the GIN search index
-   * efficiently. Pushing them into the Prisma `id IN (...)` hydration
-   * step would be equivalent but slower for large match sets.
+   * `distance_m` is NULL when the query has no `near` filter. It is
+   * a real metre value when it does. It is not currently used for
+   * sorting, but it is carried through to the response as
+   * `distanceMeters`.
+   *
+   * The `q` parameter is required by the signature but may be an
+   * empty string, which the SQL fragment below treats as "skip the
+   * full-text predicate". This keeps the caller's branching simple
+   * while allowing the same SQL to serve both cases.
    */
-  private async listWithSearch(
+  private async listWithRawSql(
     q: string,
     limit: number,
     cursor: { startAt: Date; id: string } | null,
     filters: DiscoveryFilters,
   ): Promise<EventListResponse> {
+    const hasSearch = q.length > 0;
+    const searchFragment = hasSearch
+      ? Prisma.sql`AND "searchVector" @@ websearch_to_tsquery('english', ${q})`
+      : Prisma.empty;
+
     const cursorFragment = cursor
       ? Prisma.sql`AND ("startAt" > ${cursor.startAt} OR ("startAt" = ${cursor.startAt} AND "id" > ${cursor.id}))`
       : Prisma.empty;
@@ -379,16 +451,40 @@ export class EventsService {
       ? Prisma.sql`AND "startAt" <= ${filters.to}`
       : Prisma.empty;
 
-    const idRows = await this.prisma.$queryRaw<{ id: string; startAt: Date }[]>`
-      SELECT "id", "startAt" FROM "events"
-      WHERE "searchVector" @@ websearch_to_tsquery('english', ${q})
-        AND "status" = 'PUBLISHED'::"EventStatus"
+    // The spatial fragments. `ref` is a geography point constructed
+    // from the caller's lat/lng. `ST_DWithin` filters by radius;
+    // `ST_Distance` computes the value returned as distanceMeters.
+    // Both use the GiST index on `location`.
+    //
+    // When there is no near filter, `distanceFragment` selects NULL
+    // so the column shape is stable across both cases, and
+    // `nearFragment` is empty.
+    let distanceFragment = Prisma.sql`NULL::double precision AS distance_m`;
+    let nearFragment = Prisma.empty;
+
+    if (filters.near) {
+      const ref = Prisma.sql`ST_SetSRID(ST_MakePoint(${filters.near.lng}, ${filters.near.lat}), 4326)::geography`;
+      // Note the order in ST_MakePoint: (longitude, latitude). This
+      // mirrors the trigger's convention (Phase 21) and is the
+      // source of the most common PostGIS bug. Do not "fix" it.
+      distanceFragment = Prisma.sql`ST_Distance("location", ${ref})::double precision AS distance_m`;
+      nearFragment = Prisma.sql`AND ST_DWithin("location", ${ref}, ${filters.near.radiusMeters})`;
+    }
+
+    const idRows = await this.prisma.$queryRaw<
+      { id: string; startAt: Date; distance_m: number | null }[]
+    >`
+      SELECT "id", "startAt", ${distanceFragment}
+      FROM "events"
+      WHERE "status" = 'PUBLISHED'::"EventStatus"
         AND "visibility" = 'PUBLIC'::"EventVisibility"
         AND "endAt" > now()
+        ${searchFragment}
         ${categoryFragment}
         ${tagFragment}
         ${fromFragment}
         ${toFragment}
+        ${nearFragment}
         ${cursorFragment}
       ORDER BY "startAt" ASC, "id" ASC
       LIMIT ${limit + 1}
@@ -401,6 +497,12 @@ export class EventsService {
       return { items: [], nextCursor: null };
     }
 
+    // Hydrate. The map from id -> distance survives the round trip
+    // to Prisma and back; the sequence is restored by ordering.
+    const distanceById = new Map<string, number | null>(
+      pageRows.map((r) => [r.id, r.distance_m]),
+    );
+
     const events = await this.prisma.event.findMany({
       where: { id: { in: pageRows.map((r) => r.id) } },
       orderBy: [{ startAt: 'asc' }, { id: 'asc' }],
@@ -410,7 +512,9 @@ export class EventsService {
     const lastRow = pageRows[pageRows.length - 1];
 
     return {
-      items: events.map((e) => this.toSummary(e)),
+      items: events.map((e) =>
+        this.toSummary(e, distanceById.get(e.id) ?? null),
+      ),
       nextCursor: hasMore && lastRow ? this.encodeCursor(lastRow) : null,
     };
   }
@@ -470,8 +574,15 @@ export class EventsService {
    * Explicit field mapping, same discipline as toResponse(): adding
    * a column to `Event` does not leak through a list endpoint until
    * this method is deliberately updated.
+   *
+   * `distanceMeters` comes from the raw-SQL path's distance_m column
+   * (or null for the pure-Prisma path); it is never recovered from
+   * the Prisma row.
    */
-  private toSummary(event: EventWithRelations): EventSummary {
+  private toSummary(
+    event: EventWithRelations,
+    distanceMeters: number | null,
+  ): EventSummary {
     return {
       id: event.id,
       code: event.code,
@@ -484,6 +595,7 @@ export class EventsService {
       venueName: event.venueName,
       category: event.category,
       host: event.host,
+      distanceMeters,
     };
   }
 
