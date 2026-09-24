@@ -247,6 +247,22 @@ pnpm --filter @eventra/api prisma:seed
 Idempotent — safe to run any number of times. Production runs it once
 after `prisma migrate deploy`.
 
+### Event creation
+
+`POST /events` creates a new event in `DRAFT` status owned by the
+authenticated host. The `hostId` is taken from the access token —
+never from the request body — and the DTO rejects any request that
+includes a `hostId` field.
+
+A 5-digit `code` is generated at creation and used for shareable
+direct links (`/e/48213`). Codes are random (not sequential) so
+unlisted events cannot be enumerated. Collisions are retried up to
+five times before the endpoint returns `500`.
+
+Timezones are validated against Node's built-in IANA database.
+`endAt` must be strictly after `startAt`. Tags are stored lowercase,
+trimmed, deduplicated, and capped at 20 per event.
+
 ## API endpoints
 
 | Method | Path | Auth | Notes |
@@ -259,6 +275,7 @@ after `prisma migrate deploy`.
 | GET | `/auth/me` | Bearer | Returns the current user. |
 | POST | `/auth/become-host` | Bearer | Upgrades the caller from USER to HOST. Idempotent. Returns the updated user. |
 | GET | `/admin/users` | Bearer + ADMIN role | Returns the most recent 100 users. |
+| POST | `/events` | Bearer + HOST/ADMIN | Body: `CreateEventDto`. Returns the created event. Always starts as `DRAFT`; `hostId` comes from the token. |
 
 ## Authentication model
 

@@ -7,6 +7,7 @@ import { AppService } from './app.service';
 import { AuthModule } from './auth/auth.module';
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 import { RolesGuard } from './auth/guards/roles.guard';
+import { EventsModule } from './events/events.module';
 import { PrismaModule } from './prisma/prisma.module';
 
 /**
@@ -25,7 +26,7 @@ import { PrismaModule } from './prisma/prisma.module';
  * (RolesGuard would see no user yet).
  */
 @Module({
-  imports: [PrismaModule, AuthModule, AdminModule],
+  imports: [PrismaModule, AuthModule, EventsModule, AdminModule],
   controllers: [AppController],
   providers: [
     AppService,
