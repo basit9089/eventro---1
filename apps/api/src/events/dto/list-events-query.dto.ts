@@ -1,5 +1,6 @@
 import { Type, Transform } from 'class-transformer';
 import {
+  IsIn,
   IsISO8601,
   IsInt,
   IsLatitude,
@@ -12,19 +13,19 @@ import {
 } from 'class-validator';
 
 export const MAX_LIST_LIMIT = 50;
-
-/**
- * Radius bounds in metres. A caller that omits `radius` gets the
- * default; one that supplies a value gets validation.
- *
- * The default (50 km) covers a metro area. The cap (500 km) is a
- * safety net: beyond that, "nearby" is meaningless and the query
- * would degenerate into a full-table scan returning most of the
- * platform. Both are product constants, not implementation details,
- * so they live next to the DTO they parameterize.
- */
 export const DEFAULT_NEARBY_RADIUS_METERS = 50_000;
 export const MAX_NEARBY_RADIUS_METERS = 500_000;
+
+/**
+ * The supported sort keys.
+ *
+ * `popular` is deliberately absent - the platform has no engagement
+ * data source yet (no saves, no ticket sales, no check-ins). It
+ * returns 400 with the standard validator message listing the
+ * supported values. See the phase explanation for the reasoning.
+ */
+export const SUPPORTED_SORTS = ['date', 'newest', 'distance'] as const;
+export type SortKey = (typeof SUPPORTED_SORTS)[number];
 
 const trimString = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
@@ -159,4 +160,20 @@ export class ListEventsQueryDto {
   @Min(100)
   @Max(MAX_NEARBY_RADIUS_METERS)
   radius?: number;
+
+  /**
+   * Sort order for the result set.
+   *
+   *   date      startAt ASC        (default - the "when can I go?" order)
+   *   newest    publishedAt DESC   (most recently published first)
+   *   distance  metres from lat/lng ASC (requires lat and lng)
+   *
+   * Omitting `sort` is equivalent to `sort=date`. The default is
+   * intentionally the same as every prior phase, so existing clients
+   * that never send `sort` see no change.
+   */
+  @IsOptional()
+  @Transform(trimString)
+  @IsIn(SUPPORTED_SORTS)
+  sort?: SortKey;
 }

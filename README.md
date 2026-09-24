@@ -418,6 +418,7 @@ as AND — an event must match every filter supplied.
 | `to` | `?to=2026-11-01` | Events whose **start time** is on or before this instant (inclusive). |
 | `lat` + `lng` | `?lat=6.4281&lng=3.4219` | Restricts to events within `radius` metres of the point. Both must be supplied together. |
 | `radius` | `?lat=6.4281&lng=3.4219&radius=5000` | Radius in metres. Default 50000, max 500000. Requires `lat`/`lng`. |
+| `sort` | `?sort=newest` | Result ordering: `date` (default), `newest`, `distance`. See Sorting below. |
 
 Examples:
 
@@ -477,7 +478,7 @@ curl 'http://localhost:3001/events?lat=6.4281&lng=3.4219&radius=10000&category=p
 - Events without coordinates (`location IS NULL`) are excluded.
 - **Sort order is unchanged**: `startAt, id` ascending. Nearby is a
   *filter*, not a sort. Callers who want nearest-first sort will use
-  `?sort=distance` in Phase 23.
+  `?sort=distance` (see Sorting below).
 - The **`EventSummary` response includes `distanceMeters`** when
   lat/lng were supplied, and `null` otherwise. The value is the
   straight-line distance from the reference point to the event, in
@@ -486,6 +487,83 @@ curl 'http://localhost:3001/events?lat=6.4281&lng=3.4219&radius=10000&category=p
 Filters compose with cursor pagination as with every other filter.
 When lat, lng, radius, or any other filter changes, discard the
 cursor.
+
+### Sorting
+
+`?sort=` selects the order of the result set. All three sorts keep
+`endAt > now()` (the event must still be live) and the PUBLISHED +
+PUBLIC scoping from the discovery feed, so a sort can never leak a
+past, private, or draft event.
+
+| Value | Ordering | Meaning |
+| --- | --- | --- |
+| `date` (default) | `startAt` ASC, `id` ASC | "When can I go?" — the ordering every earlier phase used. |
+| `newest` | `publishedAt` DESC, `id` ASC | "What was just announced?" Most recently published first. |
+| `distance` | distance from the point ASC, `id` ASC | "What's closest?" Nearest to `lat`/`lng` first. |
+
+Details:
+
+- **`newest`** orders by `publishedAt` — the UTC instant the event
+  was first published (null while a draft). The discovery scope only
+  contains PUBLISHED events, so no null `publishedAt` can slip in;
+  the `(status, visibility, publishedAt)` index backs the order.
+- **`distance`** orders by the WGS84 straight-line distance from
+  `lat`/`lng`, computed by PostGIS `ST_Distance` — the same
+  ellipsoid used by nearby filtering. It is a *sort*, not a filter:
+  the result set is still scoped by `radius` and every other filter.
+  It requires `lat` and `lng`; sending it without them returns
+  `400 sort=distance requires lat and lng.` If supplied, every
+  summary carries `distanceMeters`.
+- An unsupported sort (e.g. `?sort=popular`) returns `400` with a
+  message that lists the supported values. `popular` is deliberately
+  absent: there is no engagement data to rank by yet, and returning
+  it would silently fall back to some arbitrary order.
+
+```bash
+# Most recently published first.
+curl 'http://localhost:3001/events?sort=newest'
+
+# Nearest first, within 5 km of downtown Lagos.
+curl 'http://localhost:3001/events?sort=distance&lat=6.4281&lng=3.4219&radius=5000'
+
+# Sort composes with the search and date-range filters.
+curl 'http://localhost:3001/events?q=jazz&from=2026-10-01&sort=newest'
+```
+
+When the sort (or any filter) changes, discard the cursor — a cursor
+issued under one sort is not meaningful under another.
+
+### Cursor format (v2)
+
+Cursors changed in Phase 23, from v1 (which never shipped) to v2.
+
+**v1 (removed)**
+
+v1 encoded `base64url( "<ISO startAt>|<id>" )` — a two-part token
+compressing the verdict (startAt, id). It no longer exists in the
+codebase.
+
+**v2 (current)**
+
+A v2 cursor is `base64url( "<sort>|<sort value>|<id>" )`, three
+parts:
+
+| Part | Value |
+| --- | --- |
+| `<sort>` | The sort that produced the cursor: `date`, `newest`, or `distance`. |
+| `<sort value>` | The order key of the last item — an ISO-8601 instant for `date`/`newest`, a bare number of metres for `distance`. |
+| `<id>` | The last item's id, the tie-breaker when sort values collide. |
+
+Validating the token:
+
+- A well-formed token for the **wrong sort** returns
+  `400 Cursor does not match the active sort.`
+- A token that is not well-formed (too few parts, empty id, an
+  unparseable date, a non-numeric distance) returns
+  `400 Invalid cursor.`
+
+A cursor is opaque to clients: treat it as an opaque string, send it
+back unchanged, and discard it whenever the query parameters change.
 
 ### Deferred: free/paid and price range filters
 
@@ -567,7 +645,7 @@ Used by the "Newest" sort in Phase 23 and by any UI that shows
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | GET | `/health` | none | Uptime / smoke check. Marked `@Public()`. |
-| GET | `/events` | none | Public discovery list. Query: `limit`, `cursor`, `q`, `category`, `tag`, `from`, `to`, `lat`, `lng`, `radius`. Returns `{ items, nextCursor }`. |
+| GET | `/events` | none | Public discovery list. Query: `limit`, `cursor`, `q`, `category`, `tag`, `from`, `to`, `lat`, `lng`, `radius`, `sort`. Returns `{ items, nextCursor }`. |
 | GET | `/categories` | none | List of event categories, in sort order. |
 | GET | `/tags` | none | Top 100 tags used by live public events, with counts. |
 | POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |

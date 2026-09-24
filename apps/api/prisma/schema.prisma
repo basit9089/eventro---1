@@ -304,6 +304,16 @@ model Event {
   // (they eliminate most rows), then the range/sort column.
   @@index([status, visibility, startAt])
 
+  // Supports `?sort=newest` (publishedAt DESC) with the discovery
+  // visibility filter from Phase 15. Postgres reverse-scans a btree
+  // index, so this ASC index answers a DESC query efficiently; no
+  // explicit DESC sort order is required.
+  //
+  // The lead columns match DISCOVERY_VISIBILITY_FILTER so the index
+  // narrows to the eligible rows first; the trailing column supplies
+  // the order.
+  @@index([status, visibility, publishedAt])
+
   // GIN index on `tags`. Required for the `tags @> ARRAY['x']` filter
   // added in Phase 19 (GET /events?tag=...). Without this, filtering
   // by tag is a sequential scan on the whole table.

@@ -26,6 +26,7 @@ import {
   DEFAULT_NEARBY_RADIUS_METERS,
   ListEventsQueryDto,
   MAX_LIST_LIMIT,
+  type SortKey,
 } from './dto/list-events-query.dto';
 import type { UpdateEventDto } from './dto/update-event.dto';
 import { generateEventCode } from './event-code.generator';
@@ -183,7 +184,7 @@ export interface EventListResponse {
  *   The list paths already take (limit, cursor) plus every filter.
  *   Adding two more positional parameters would make the call sites
  *   hard to read and easy to get wrong. A single object is also
- *   what the two internal paths (`listWithoutSearch`,
+ *   what the two internal paths (`listWithPrisma`,
  *   `listWithRawSql`) will grow into as more filters are added.
  *
  * All fields are optional. Absent means "no constraint".
@@ -226,36 +227,37 @@ export class EventsService {
   constructor(private readonly prisma: PrismaService) {}
 
   // -------------------------------------------------------------------------
-  // List (Phase 17, search in Phase 18, nearby in Phase 22)
+  // List (Phase 17, search in Phase 18, nearby in Phase 22, sort in Phase 23)
   // -------------------------------------------------------------------------
 
   /**
    * Paginated public discovery list.
    *
-   * Resolves all filter values once (category slug -> id, ISO date
-   * strings -> Date objects, cross-field validation), then delegates
-   * to the appropriate query path.
+   * Orchestration only: resolves the sort, resolves the filters,
+   * decodes the cursor, and dispatches to the appropriate query path.
    */
   async list(query: ListEventsQueryDto): Promise<EventListResponse> {
     const limit = Math.min(query.limit ?? DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
-    const cursor = query.cursor ? this.decodeCursor(query.cursor) : null;
-    const q = query.q?.trim();
-    const filters = await this.resolveFilters(query);
+    const sort: SortKey = query.sort ?? 'date';
+    const filters = await this.resolveFilters(query, sort);
 
-    // Three code paths:
-    //   - No search, no spatial:  pure Prisma, one round trip.
-    //   - Search or spatial:      raw SQL for the id set, then
-    //                             Prisma hydration. The raw path is
-    //                             necessary because Prisma's query
-    //                             builder cannot express either
-    //                             `searchVector @@ tsquery` or
-    //                             `ST_DWithin(location, ...)`.
-    const needsRawPath = (q && q.length > 0) || filters.near !== undefined;
+    // Decode the cursor against the active sort. A cursor issued for
+    // a different sort is rejected rather than silently misread.
+    const cursor = query.cursor ? this.decodeCursor(query.cursor, sort) : null;
+
+    const q = query.q?.trim() ?? '';
+
+    // Raw SQL is required when Prisma cannot express the query:
+    //   - full-text search           (searchVector @@ tsquery)
+    //   - spatial filter             (ST_DWithin)
+    //   - distance sort              (ST_Distance in ORDER BY)
+    const needsRawPath =
+      q.length > 0 || filters.near !== undefined || sort === 'distance';
 
     if (needsRawPath) {
-      return this.listWithRawSql(q ?? '', limit, cursor, filters);
+      return this.listWithRawSql(q, limit, cursor, filters, sort);
     }
-    return this.listWithoutSearch(limit, cursor, filters);
+    return this.listWithPrisma(limit, cursor, filters, sort);
   }
 
   /**
@@ -268,6 +270,7 @@ export class EventsService {
    */
   private async resolveFilters(
     query: ListEventsQueryDto,
+    sort: SortKey,
   ): Promise<DiscoveryFilters> {
     const filters: DiscoveryFilters = {};
 
@@ -338,18 +341,29 @@ export class EventsService {
       throw new BadRequestException('radius requires lat and lng.');
     }
 
+    // sort=distance is meaningless without a reference point. The
+    // DTO only guarantees `sort` is a supported value, not that it
+    // is consistent with the spatial filters. That consistency is
+    // this method's job, same as the lat/lng pair check above.
+    if (sort === 'distance' && !filters.near) {
+      throw new BadRequestException('sort=distance requires lat and lng.');
+    }
+
     return filters;
   }
 
   /**
-   * Discovery list with no search term. Straight Prisma query.
-   * The optional category and tag filters apply as additional
-   * top-level AND clauses.
+   * Discovery list via the plain Prisma query builder.
+   *
+   * Only reachable when neither search, `near`, nor `distance` sort
+   * is active (see list()). Supports two of the three sorts:
+   * `date` and `newest`. `distance` can never reach this path.
    */
-  private async listWithoutSearch(
+  private async listWithPrisma(
     limit: number,
-    cursor: { startAt: Date; id: string } | null,
+    cursor: { value: Date | number; id: string } | null,
     filters: DiscoveryFilters,
+    sort: SortKey,
   ): Promise<EventListResponse> {
     const where: Prisma.EventWhereInput = {
       ...DISCOVERY_VISIBILITY_FILTER,
@@ -367,15 +381,58 @@ export class EventsService {
       where.startAt = startAtFilter;
     }
 
-    // Cursor: appended as an OR clause. It composes with the date
-    // range above by ANDing (Prisma joins top-level keys with AND).
+    // Cursor: appended as an OR clause (Prisma joins top-level keys
+    // with AND). Which column the cursor's value orders against
+    // depends on the active sort.
     if (cursor) {
-      where.OR = [
-        { startAt: { gt: cursor.startAt } },
-        { startAt: cursor.startAt, id: { gt: cursor.id } },
-      ];
+      if (sort === 'newest') {
+        where.OR = [
+          { publishedAt: { lt: cursor.value as Date } },
+          {
+            publishedAt: cursor.value as Date,
+            id: { gt: cursor.id },
+          },
+        ];
+      } else {
+        // date (the only other sort that reaches this path)
+        where.OR = [
+          { startAt: { gt: cursor.value as Date } },
+          { startAt: cursor.value as Date, id: { gt: cursor.id } },
+        ];
+      }
     }
 
+    // newest: publishedAt DESC. THE ONLY branch that differs from
+    // `date` inside this method.
+    if (sort === 'newest') {
+      // Every event in the discovery feed is PUBLISHED (the status
+      // filter above guarantees it), so no IS NOT NULL guard is
+      // needed on this path.
+      const rows = await this.prisma.event.findMany({
+        where,
+        orderBy: [{ publishedAt: 'desc' }, { id: 'asc' }],
+        take: limit + 1,
+        include: EVENT_INCLUDE,
+      });
+
+      const hasMore = rows.length > limit;
+      const page = hasMore ? rows.slice(0, limit) : rows;
+      const lastRow = page[page.length - 1];
+
+      return {
+        items: page.map((row) => this.toSummary(row, null)),
+        nextCursor:
+          hasMore && lastRow
+            ? this.encodeCursor({
+                sort,
+                value: lastRow.publishedAt as Date,
+                id: lastRow.id,
+              })
+            : null,
+      };
+    }
+
+    // date (default)
     const rows = await this.prisma.event.findMany({
       where,
       orderBy: [{ startAt: 'asc' }, { id: 'asc' }],
@@ -389,45 +446,67 @@ export class EventsService {
 
     return {
       items: page.map((row) => this.toSummary(row, null)),
-      nextCursor: hasMore && lastRow ? this.encodeCursor(lastRow) : null,
+      nextCursor:
+        hasMore && lastRow
+          ? this.encodeCursor({
+              sort,
+              value: lastRow.startAt,
+              id: lastRow.id,
+            })
+          : null,
     };
   }
 
   /**
-   * The raw-SQL path. Handles any combination of full-text search
-   * and/or spatial filter. When both are absent, this method is not
-   * called (see list()).
+   * The raw-SQL path. Handles any combination of full-text search,
+   * the `near` filter, and the `distance` sort. When none of those
+   * are active, this method is not called (see list()).
    *
    * Structure:
-   *   1. Raw SELECT of `(id, startAt, distance_m)` for the matching
-   *      rows, applying every active filter and the cursor.
+   *   1. Raw SELECT of `(id, startAt, publishedAt?, distance_m?)`
+   *      for the matching rows, applying every active filter and
+   *      the cursor.
    *   2. Prisma findMany on those ids to hydrate relations and
-   *      build the full EventSummary objects.
+   *      build the full EventSummary objects, then render them in
+   *      the raw SQL's (sort-specific) sequence.
    *
-   * `distance_m` is NULL when the query has no `near` filter. It is
-   * a real metre value when it does. It is not currently used for
-   * sorting, but it is carried through to the response as
-   * `distanceMeters`.
+   * The two optional sort columns are selected as NULL when their
+   * sort is not active, so the row shape is stable across calls.
    *
    * The `q` parameter is required by the signature but may be an
-   * empty string, which the SQL fragment below treats as "skip the
+   * empty string, which the SQL fragments below treat as "skip the
    * full-text predicate". This keeps the caller's branching simple
    * while allowing the same SQL to serve both cases.
    */
   private async listWithRawSql(
     q: string,
     limit: number,
-    cursor: { startAt: Date; id: string } | null,
+    cursor: { value: Date | number; id: string } | null,
     filters: DiscoveryFilters,
+    sort: SortKey,
   ): Promise<EventListResponse> {
     const hasSearch = q.length > 0;
     const searchFragment = hasSearch
       ? Prisma.sql`AND "searchVector" @@ websearch_to_tsquery('english', ${q})`
       : Prisma.empty;
 
-    const cursorFragment = cursor
-      ? Prisma.sql`AND ("startAt" > ${cursor.startAt} OR ("startAt" = ${cursor.startAt} AND "id" > ${cursor.id}))`
-      : Prisma.empty;
+    // The `newest` sort reads publishedAt, which is NULL while an
+    // event is a draft. In the discovery scope every row is
+    // PUBLISHED (the status filter below guarantees it), so this
+    // guard is belts-and-braces: it states the intent and keeps the
+    // `newest` cursor sound even if a cancelled event ever reached
+    // this query by mistake elsewhere.
+    const newestGuardFragment =
+      sort === 'newest'
+        ? Prisma.sql`AND "publishedAt" IS NOT NULL`
+        : Prisma.empty;
+
+    // Only the `newest` sort needs the actual publishedAt value;
+    // every other sort selects NULL so the row shape stays uniform.
+    const newestFragment =
+      sort === 'newest'
+        ? Prisma.sql`"publishedAt"`
+        : Prisma.sql`NULL::timestamp AS "publishedAt"`;
 
     const categoryFragment = filters.categoryId
       ? Prisma.sql`AND "categoryId" = ${filters.categoryId}`
@@ -451,30 +530,63 @@ export class EventsService {
       ? Prisma.sql`AND "startAt" <= ${filters.to}`
       : Prisma.empty;
 
-    // The spatial fragments. `ref` is a geography point constructed
+    // The spatial section. `ref` is a geography point constructed
     // from the caller's lat/lng. `ST_DWithin` filters by radius;
-    // `ST_Distance` computes the value returned as distanceMeters.
-    // Both use the GiST index on `location`.
+    // `ST_Distance` computes the value surfaced as distanceMeters
+    // and used by the `distance` sort. Both use the GiST index on
+    // `location`.
     //
-    // When there is no near filter, `distanceFragment` selects NULL
-    // so the column shape is stable across both cases, and
-    // `nearFragment` is empty.
-    let distanceFragment = Prisma.sql`NULL::double precision AS distance_m`;
+    // `distanceExpr` is defined once and reused in three places:
+    //   - the SELECT alias `distance_m`
+    //   - the `distance` ORDER BY (via the alias - legal there)
+    //   - the `distance` cursor clause (below)
+    // The cursor clause must repeat the expression rather than name
+    // the alias: Postgres evaluates WHERE before the SELECT list, so
+    // output-column aliases are not visible in WHERE.
+    let distanceExpr = Prisma.sql`NULL::double precision`;
+    let distanceFragment = Prisma.sql`${distanceExpr} AS distance_m`;
     let nearFragment = Prisma.empty;
 
     if (filters.near) {
-      const ref = Prisma.sql`ST_SetSRID(ST_MakePoint(${filters.near.lng}, ${filters.near.lat}), 4326)::geography`;
       // Note the order in ST_MakePoint: (longitude, latitude). This
       // mirrors the trigger's convention (Phase 21) and is the
       // source of the most common PostGIS bug. Do not "fix" it.
-      distanceFragment = Prisma.sql`ST_Distance("location", ${ref})::double precision AS distance_m`;
+      const ref = Prisma.sql`ST_SetSRID(ST_MakePoint(${filters.near.lng}, ${filters.near.lat}), 4326)::geography`;
+      distanceExpr = Prisma.sql`ST_Distance("location", ${ref})::double precision`;
+      distanceFragment = Prisma.sql`${distanceExpr} AS distance_m`;
       nearFragment = Prisma.sql`AND ST_DWithin("location", ${ref}, ${filters.near.radiusMeters})`;
     }
 
+    // Cursor. Which column the cursor's value orders against depends
+    // on the active sort. For `distance` the ORDER BY may use the
+    // SELECT alias, but WHERE cannot - so the expression is repeated
+    // here (see the note above).
+    const cursorFragment = cursor
+      ? sort === 'newest'
+        ? Prisma.sql`AND ("publishedAt" < ${cursor.value as Date} OR ("publishedAt" = ${cursor.value as Date} AND "id" > ${cursor.id}))`
+        : sort === 'distance'
+          ? Prisma.sql`AND (${distanceExpr} > ${cursor.value as number} OR (${distanceExpr} = ${cursor.value as number} AND "id" > ${cursor.id}))`
+          : // date
+            Prisma.sql`AND ("startAt" > ${cursor.value as Date} OR ("startAt" = ${cursor.value as Date} AND "id" > ${cursor.id}))`
+      : Prisma.empty;
+
+    const orderByFragment =
+      sort === 'newest'
+        ? Prisma.sql`"publishedAt" DESC, "id" ASC`
+        : sort === 'distance'
+          ? Prisma.sql`distance_m ASC, "id" ASC`
+          : // date
+            Prisma.sql`"startAt" ASC, "id" ASC`;
+
     const idRows = await this.prisma.$queryRaw<
-      { id: string; startAt: Date; distance_m: number | null }[]
+      {
+        id: string;
+        startAt: Date;
+        publishedAt: Date | null;
+        distance_m: number | null;
+      }[]
     >`
-      SELECT "id", "startAt", ${distanceFragment}
+      SELECT "id", "startAt", ${newestFragment}, ${distanceFragment}
       FROM "events"
       WHERE "status" = 'PUBLISHED'::"EventStatus"
         AND "visibility" = 'PUBLIC'::"EventVisibility"
@@ -485,8 +597,9 @@ export class EventsService {
         ${fromFragment}
         ${toFragment}
         ${nearFragment}
+        ${newestGuardFragment}
         ${cursorFragment}
-      ORDER BY "startAt" ASC, "id" ASC
+      ORDER BY ${orderByFragment}
       LIMIT ${limit + 1}
     `;
 
@@ -497,44 +610,83 @@ export class EventsService {
       return { items: [], nextCursor: null };
     }
 
+    // Normalize each raw row to a single cursor `value`, so the code
+    // below (distance reconstruction, hydration ordering, nextCursor
+    // encoding) is agnostic to which sort supplied it.
+    const rows = pageRows.map((r) => ({
+      ...r,
+      value: (sort === 'newest'
+        ? r.publishedAt
+        : sort === 'distance'
+          ? r.distance_m
+          : r.startAt) as Date | number,
+    }));
+
     // Hydrate. The map from id -> distance survives the round trip
-    // to Prisma and back; the sequence is restored by ordering.
+    // to Prisma and back.
     const distanceById = new Map<string, number | null>(
-      pageRows.map((r) => [r.id, r.distance_m]),
+      rows.map((r) => [r.id, r.distance_m]),
     );
 
     const events = await this.prisma.event.findMany({
-      where: { id: { in: pageRows.map((r) => r.id) } },
-      orderBy: [{ startAt: 'asc' }, { id: 'asc' }],
+      where: { id: { in: rows.map((r) => r.id) } },
       include: EVENT_INCLUDE,
     });
 
-    const lastRow = pageRows[pageRows.length - 1];
+    // findMany returns rows in no guaranteed order. Render them in
+    // the raw SQL's (sort-specific) sequence instead.
+    const byId = new Map(events.map((e) => [e.id, e]));
+    const orderedEvents = rows
+      .map((r) => byId.get(r.id))
+      .filter((e): e is EventWithRelations => e !== undefined);
+
+    const lastRow = rows[rows.length - 1];
 
     return {
-      items: events.map((e) =>
+      items: orderedEvents.map((e) =>
         this.toSummary(e, distanceById.get(e.id) ?? null),
       ),
-      nextCursor: hasMore && lastRow ? this.encodeCursor(lastRow) : null,
+      nextCursor:
+        hasMore && lastRow
+          ? this.encodeCursor({
+              sort,
+              value: lastRow.value,
+              id: lastRow.id,
+            })
+          : null,
     };
   }
 
   /**
    * Encode a cursor from the last row of a page.
    *
-   * Format: base64url( "<startAt ISO string>|<id>" ). base64url is
-   * URL-safe (no `+`, `/`, or `=` padding), so the token can be
-   * passed as a query parameter without escaping.
+   * Format: base64url( "<sort>|<raw value>|<id>" ). The raw value is
+   * the sort key's natural serialization:
+   *
+   *   date      startAt.toISOString()   (a full ISO 8601 instant)
+   *   newest    publishedAt.toISOString()
+   *   distance  the distance in metres as a plain number
+   *
+   * base64url is URL-safe (no `+`, `/`, or `=` padding), so the
+   * token can be passed as a query parameter without escaping.
    *
    * The format is not a public contract. If a future phase changes
-   * the sort key (say, to `(distance, id)` for nearby events), the
-   * encoding changes and old cursors become invalid - which is fine,
-   * because a client should discard its cursor whenever the query
-   * parameters change.
+   * the sort key, the encoding changes and old cursors become
+   * invalid - which is fine, because a client should discard its
+   * cursor whenever the query parameters change.
    */
-  private encodeCursor(event: { startAt: Date; id: string }): string {
+  private encodeCursor(params: {
+    sort: SortKey;
+    value: Date | number;
+    id: string;
+  }): string {
+    const rawValue =
+      params.sort === 'distance'
+        ? `${params.value as number}`
+        : (params.value as Date).toISOString();
+
     return Buffer.from(
-      `${event.startAt.toISOString()}|${event.id}`,
+      `${params.sort}|${rawValue}|${params.id}`,
       'utf8',
     ).toString('base64url');
   }
@@ -542,30 +694,60 @@ export class EventsService {
   /**
    * Decode a cursor from a client request.
    *
-   * Throws BadRequestException on any malformed input. The message
-   * is intentionally generic ("Invalid cursor.") - the client cannot
-   * fix a specific field of a value it should treat as opaque.
+   * Throws BadRequestException on any malformed input. Two failure
+   * modes with distinct messages:
+   *
+   *   "Invalid cursor."       - malformed (fewer than 3 parts, empty
+   *                             id, an unparseable Date, or a
+   *                             non-numeric distance value)
+   *   "Cursor does not match the active sort." - well-formed but
+   *                             issued for a different sort
+   *
+   * A cursor is never "wrong", just stale - the client should
+   * discard it and re-issue the query. The two messages make it
+   * obvious which kind of staleness it is.
    */
-  private decodeCursor(cursor: string): { startAt: Date; id: string } {
+  private decodeCursor(
+    cursor: string,
+    expectedSort: SortKey,
+  ): { value: Date | number; id: string } {
     // Buffer.from with 'base64url' is lenient with malformed input -
     // it decodes to garbage rather than throwing. So the validation
     // below is where we catch bad cursors, not the decode step.
     const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
 
-    const pipeIndex = decoded.indexOf('|');
-    if (pipeIndex === -1) {
+    const firstPipe = decoded.indexOf('|');
+    const secondPipe = decoded.indexOf('|', firstPipe + 1);
+    if (firstPipe === -1 || secondPipe === -1) {
       throw new BadRequestException('Invalid cursor.');
     }
 
-    const isoPart = decoded.slice(0, pipeIndex);
-    const idPart = decoded.slice(pipeIndex + 1);
+    const sort = decoded.slice(0, firstPipe);
+    const rawValue = decoded.slice(firstPipe + 1, secondPipe);
+    const id = decoded.slice(secondPipe + 1);
 
-    const startAt = new Date(isoPart);
-    if (Number.isNaN(startAt.getTime()) || idPart.length === 0) {
+    if (id.length === 0) {
       throw new BadRequestException('Invalid cursor.');
     }
 
-    return { startAt, id: idPart };
+    if (sort !== expectedSort) {
+      throw new BadRequestException('Cursor does not match the active sort.');
+    }
+
+    let value: Date | number;
+    if (expectedSort === 'distance') {
+      value = Number(rawValue);
+      if (!Number.isFinite(value)) {
+        throw new BadRequestException('Invalid cursor.');
+      }
+    } else {
+      value = new Date(rawValue);
+      if (Number.isNaN(value.getTime())) {
+        throw new BadRequestException('Invalid cursor.');
+      }
+    }
+
+    return { value, id };
   }
 
   /**
