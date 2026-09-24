@@ -1,58 +1,39 @@
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
   Injectable,
   InternalServerErrorException,
   Logger,
+  NotFoundException,
 } from '@nestjs/common';
 import {
   EventStatus,
   EventVisibility,
   Prisma,
-  type UserRole,
+  UserRole,
+  type UserRole as UserRoleType,
 } from '@prisma/client';
 
+import type { AuthenticatedUser } from '../auth/types';
 import { PrismaService } from '../prisma/prisma.service';
 import type { CreateEventDto } from './dto/create-event.dto';
+import type { UpdateEventDto } from './dto/update-event.dto';
 import { generateEventCode } from './event-code.generator';
 
-/**
- * How many times to retry on a code collision before giving up.
- *
- * With 100,000 possible codes and a realistically small table, the
- * per-attempt collision probability is low and drops fast: at 1,000
- * events it is ~1%, at 10,000 it is ~10%. Five attempts makes total
- * failure probability effectively zero until the table holds tens of
- * thousands of live events - and by then a longer code or a
- * different strategy will be the right answer anyway.
- */
 const MAX_CODE_ATTEMPTS = 5;
 
-/** Safe summary of the event's host, embedded in the response. */
 export interface EventHostSummary {
   id: string;
-  role: UserRole;
+  role: UserRoleType;
 }
 
-/** Safe summary of the event's category, embedded in the response. */
 export interface EventCategorySummary {
   id: string;
   name: string;
   slug: string;
 }
 
-/**
- * The response shape for a single event.
- *
- * Explicitly constructed, not spread from the Prisma row. This
- * guarantees that adding a new column to `Event` in a future phase
- * cannot accidentally leak through this endpoint until the author
- * updates `toResponse`.
- *
- * `host.email` is deliberately NOT included. The host's email is
- * not needed to render an event, and exposing it would be a privacy
- * leak the moment this same shape is reused on a public "get event"
- * endpoint in a later phase.
- */
 export interface EventResponse {
   id: string;
   code: string;
@@ -77,7 +58,6 @@ export interface EventResponse {
   updatedAt: Date;
 }
 
-/** Prisma payload type for an Event with its embedded relations. */
 type EventWithRelations = Prisma.EventGetPayload<{
   include: {
     host: { select: { id: true; role: true } };
@@ -85,7 +65,6 @@ type EventWithRelations = Prisma.EventGetPayload<{
   };
 }>;
 
-/** Prisma include clause reused by every method that returns an EventResponse. */
 const EVENT_INCLUDE = {
   host: { select: { id: true, role: true } },
   category: { select: { id: true, name: true, slug: true } },
@@ -97,39 +76,27 @@ export class EventsService {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  /**
-   * Create a new event owned by `hostId`.
-   *
-   * `hostId` MUST come from the authenticated user (see controller).
-   * It is never read from the request body.
-   */
+  // -------------------------------------------------------------------------
+  // Create (Phase 13, updated in Phase 14 to check endAt > startAt here)
+  // -------------------------------------------------------------------------
+
   async create(hostId: string, dto: CreateEventDto): Promise<EventResponse> {
-    // 1. The category must exist. Doing this explicitly (rather than
-    //    relying on the foreign key to reject) lets us return a clean
-    //    400 instead of a Prisma P2003 that maps to a 500.
-    const category = await this.prisma.eventCategory.findUnique({
-      where: { id: dto.categoryId },
-      select: { id: true },
-    });
-    if (!category) {
-      throw new BadRequestException('Unknown category.');
-    }
+    await this.assertCategoryExists(dto.categoryId);
 
-    // 2. Normalise tags. Lowercase, trim, drop empty, dedupe.
-    const tags = this.normalizeTags(dto.tags);
-
-    // 3. Convert ISO strings to Date objects. The DTO's @IsISO8601
-    //    guarantees these parse; `new Date(...)` here is safe.
     const startAt = new Date(dto.startAt);
     const endAt = new Date(dto.endAt);
 
-    // 4. Build the row. `status` is deliberately not set - the
-    //    schema defaults it to DRAFT. Publishing is a separate action
-    //    (Phase 14). `hostId` comes from the caller, not the DTO.
+    // Cross-field check now lives here (was @IsAfter on the DTO in
+    // Phase 13). Same check is reused by update(), where a partial
+    // patch must be merged with the existing row before comparing.
+    this.assertEndAfterStart(startAt, endAt);
+
+    const tags = this.normalizeTags(dto.tags);
+
     const data: Omit<Prisma.EventUncheckedCreateInput, 'code'> = {
       hostId,
-      categoryId: category.id,
-      title: dto.title, // already trimmed by @Transform
+      categoryId: dto.categoryId,
+      title: dto.title,
       description: dto.description,
       coverImageUrl: dto.coverImageUrl ?? null,
       tags,
@@ -145,34 +112,243 @@ export class EventsService {
       rules: dto.rules ?? null,
     };
 
-    // 5. Insert with a unique code, retrying on collision.
     return this.createWithUniqueCode(data);
   }
 
+  // -------------------------------------------------------------------------
+  // Update
+  // -------------------------------------------------------------------------
+
   /**
-   * Attempt to insert the event with a random code. On a P2002
-   * unique violation *on the code column specifically*, retry with a
-   * fresh code. Any other error propagates unchanged.
+   * Apply a partial update to an event owned by the caller.
    *
-   * Why retry-on-insert and not check-then-insert:
-   *   Check-then-insert has a race: two concurrent creates could both
-   *   see a free code and both try to insert. The second insert would
-   *   fail with P2002 anyway, so we would end up retrying regardless.
-   *   Trying the insert directly is a single round-trip in the common
-   *   case, and the retry loop is identical.
+   * Only fields present on the DTO are touched. This is a PATCH, not
+   * a PUT: omitting a field leaves the existing value alone.
+   *
+   * The cross-field `endAt > startAt` check runs against the *merged*
+   * values, so a client can move only the end time forward without
+   * having to send the unchanged start time alongside it.
    */
+  async update(
+    eventId: string,
+    user: AuthenticatedUser,
+    dto: UpdateEventDto,
+  ): Promise<EventResponse> {
+    const existing = await this.loadOwnedEvent(eventId, user);
+
+    // Validate a category change before touching the row, so a bad
+    // id produces a clean 400 instead of a Prisma FK error.
+    if (dto.categoryId !== undefined) {
+      await this.assertCategoryExists(dto.categoryId);
+    }
+
+    // Merge-and-check dates.
+    const effectiveStartAt = dto.startAt
+      ? new Date(dto.startAt)
+      : existing.startAt;
+    const effectiveEndAt = dto.endAt ? new Date(dto.endAt) : existing.endAt;
+    this.assertEndAfterStart(effectiveStartAt, effectiveEndAt);
+
+    // Build the patch object. Only keys explicitly present on the DTO
+    // are set, so undefined fields are left untouched in the DB.
+    // The `if (x !== undefined)` pattern is explicit and greppable.
+    const data: Prisma.EventUpdateInput = {};
+    if (dto.title !== undefined) data.title = dto.title;
+    if (dto.description !== undefined) data.description = dto.description;
+    if (dto.startAt !== undefined) data.startAt = new Date(dto.startAt);
+    if (dto.endAt !== undefined) data.endAt = new Date(dto.endAt);
+    if (dto.timezone !== undefined) data.timezone = dto.timezone;
+    if (dto.coverImageUrl !== undefined) data.coverImageUrl = dto.coverImageUrl;
+    if (dto.tags !== undefined) data.tags = this.normalizeTags(dto.tags);
+    if (dto.venueName !== undefined) data.venueName = dto.venueName;
+    if (dto.address !== undefined) data.address = dto.address;
+    if (dto.latitude !== undefined) data.latitude = dto.latitude;
+    if (dto.longitude !== undefined) data.longitude = dto.longitude;
+    if (dto.visibility !== undefined) data.visibility = dto.visibility;
+    if (dto.minimumAge !== undefined) data.minimumAge = dto.minimumAge;
+    if (dto.rules !== undefined) data.rules = dto.rules;
+    if (dto.categoryId !== undefined) {
+      // Relation field uses the `connect` form, not a raw id.
+      data.category = { connect: { id: dto.categoryId } };
+    }
+
+    const updated = await this.prisma.event.update({
+      where: { id: eventId },
+      data,
+      include: EVENT_INCLUDE,
+    });
+
+    this.logger.log(`Event ${eventId} updated by user ${user.id}.`);
+    return this.toResponse(updated);
+  }
+
+  // -------------------------------------------------------------------------
+  // Delete
+  // -------------------------------------------------------------------------
+
+  /**
+   * Delete an owned event.
+   *
+   * Hard delete. This is correct for the current system state because
+   * no tickets, orders, or payments exist yet — nothing references an
+   * event, so removing the row cannot orphan anything.
+   *
+   * Once Phase 33 (Ticket types) and Phase 35 (Orders) land, this must
+   * change: a published event with sold tickets cannot be hard-deleted
+   * without stranding buyers. The correct answer at that point is a
+   * soft-cancel (`status = CANCELLED`) with refund handling per §27.
+   * The `EventStatus.CANCELLED` value already exists for this reason;
+   * it is deliberately unused in this phase.
+   *
+   * Flagged for the phase that introduces ticket types.
+   */
+  async delete(eventId: string, user: AuthenticatedUser): Promise<void> {
+    await this.loadOwnedEvent(eventId, user);
+    await this.prisma.event.delete({ where: { id: eventId } });
+    this.logger.log(`Event ${eventId} deleted by user ${user.id}.`);
+  }
+
+  // -------------------------------------------------------------------------
+  // Publish
+  // -------------------------------------------------------------------------
+
+  /**
+   * Transition a DRAFT event to PUBLISHED.
+   *
+   * Idempotent: calling it on an already-PUBLISHED event returns the
+   * current state with 200 instead of an error. A retried request
+   * (flaky network, double-clicked button) should never fail.
+   *
+   * Publishing has its own validation rules that do NOT apply to a
+   * draft:
+   *   - startAt must be in the future (a draft can legitimately have
+   *     a past start time while being prepared).
+   *
+   * A CANCELLED event cannot be published — that transition is not
+   * meaningful and would require an "un-cancel" flow with its own
+   * product decisions.
+   */
+  async publish(
+    eventId: string,
+    user: AuthenticatedUser,
+  ): Promise<EventResponse> {
+    const existing = await this.loadOwnedEvent(eventId, user);
+
+    if (existing.status === EventStatus.PUBLISHED) {
+      // Idempotent: already in the desired state.
+      return this.toResponse(existing);
+    }
+
+    if (existing.status === EventStatus.CANCELLED) {
+      throw new ConflictException('A cancelled event cannot be published.');
+    }
+
+    if (existing.startAt <= new Date()) {
+      throw new BadRequestException(
+        'Cannot publish an event whose start time is in the past.',
+      );
+    }
+
+    const updated = await this.prisma.event.update({
+      where: { id: eventId },
+      data: { status: EventStatus.PUBLISHED },
+      include: EVENT_INCLUDE,
+    });
+
+    this.logger.log(`Event ${eventId} published by user ${user.id}.`);
+    return this.toResponse(updated);
+  }
+
+  // -------------------------------------------------------------------------
+  // Ownership
+  // -------------------------------------------------------------------------
+
+  /**
+   * Load an event and verify the caller may manage it.
+   *
+   * The single source of truth for "who can edit/delete/publish this
+   * event?". Every management method calls this first, so the rule is
+   * defined exactly once.
+   *
+   * Rules:
+   *   - Missing event              -> 404
+   *   - Caller is not the host,
+   *     and not an ADMIN           -> 403
+   *   - Otherwise                  -> return the row
+   *
+   * Admin bypass is present from the start because §26 requires
+   * admins to moderate events. Enforcing it here — rather than in a
+   * separate admin endpoint — means the moderation path and the
+   * normal path share the exact same code and cannot drift.
+   *
+   * Why 404 vs 403 and not always 404:
+   *   Always-404 hides existence, but the trade-off is that a user
+   *   who owns an event and mistypes its id in their own admin tool
+   *   sees "not found" and has to guess. Event ids are UUIDs, so
+   *   enumeration is infeasible; the 404/403 distinction is a small
+   *   UX win at no security cost.
+   */
+  private async loadOwnedEvent(
+    eventId: string,
+    user: AuthenticatedUser,
+  ): Promise<EventWithRelations> {
+    const event = await this.prisma.event.findUnique({
+      where: { id: eventId },
+      include: EVENT_INCLUDE,
+    });
+
+    if (!event) {
+      throw new NotFoundException('Event not found.');
+    }
+
+    const isOwner = event.hostId === user.id;
+    const isAdmin = user.role === UserRole.ADMIN;
+    if (!isOwner && !isAdmin) {
+      // Log the user id and the event id, not the email (§42).
+      this.logger.warn(
+        `User ${user.id} attempted to manage event ${eventId} owned by another host.`,
+      );
+      throw new ForbiddenException(
+        'You do not have permission to manage this event.',
+      );
+    }
+
+    return event;
+  }
+
+  // -------------------------------------------------------------------------
+  // Shared helpers
+  // -------------------------------------------------------------------------
+
+  private async assertCategoryExists(categoryId: string): Promise<void> {
+    const found = await this.prisma.eventCategory.findUnique({
+      where: { id: categoryId },
+      select: { id: true },
+    });
+    if (!found) {
+      throw new BadRequestException('Unknown category.');
+    }
+  }
+
+  private assertEndAfterStart(startAt: Date, endAt: Date): void {
+    if (Number.isNaN(startAt.getTime()) || Number.isNaN(endAt.getTime())) {
+      throw new BadRequestException('startAt and endAt must be valid dates.');
+    }
+    if (endAt <= startAt) {
+      throw new BadRequestException('endAt must be after startAt.');
+    }
+  }
+
   private async createWithUniqueCode(
     data: Omit<Prisma.EventUncheckedCreateInput, 'code'>,
   ): Promise<EventResponse> {
     for (let attempt = 1; attempt <= MAX_CODE_ATTEMPTS; attempt++) {
       const code = generateEventCode();
-
       try {
         const created = await this.prisma.event.create({
           data: { ...data, code },
           include: EVENT_INCLUDE,
         });
-
         this.logger.log(
           `Event created: ${created.id} (code ${created.code}) by host ${created.host.id}.`,
         );
@@ -184,13 +360,9 @@ export class EventsService {
           );
           continue;
         }
-        // Any other error (FK violation, DB down, ...) should not be
-        // retried - it will fail the same way again.
         throw error;
       }
     }
-
-    // Exhausted retries. Extremely unlikely in practice.
     this.logger.error(
       `Failed to allocate a unique event code after ${MAX_CODE_ATTEMPTS} attempts.`,
     );
@@ -199,30 +371,15 @@ export class EventsService {
     );
   }
 
-  /**
-   * Is this error a P2002 unique-constraint violation on `code`?
-   *
-   * Prisma exposes the affected columns in `error.meta.target`. We
-   * check specifically for "code" so a future unique constraint on
-   * some other column does not silently trigger an infinite retry
-   * loop on a column that will never change.
-   */
   private isCodeCollision(error: unknown): boolean {
     if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
     if (error.code !== 'P2002') return false;
-
     const target = error.meta?.target;
     return Array.isArray(target) && target.includes('code');
   }
 
-  /**
-   * Tags are stored lowercase, trimmed, deduplicated, and in the
-   * order the client sent them. Empty strings are dropped so the
-   * stored array never contains "" or "  ".
-   */
   private normalizeTags(input: string[] | undefined): string[] {
     if (!input || input.length === 0) return [];
-
     const seen = new Set<string>();
     const result: string[] = [];
     for (const raw of input) {
@@ -235,11 +392,6 @@ export class EventsService {
     return result;
   }
 
-  /**
-   * Map a Prisma row to the public response shape. Explicit field
-   * mapping: adding a column to `Event` in a later phase does not
-   * leak through here until someone updates this method.
-   */
   private toResponse(event: EventWithRelations): EventResponse {
     return {
       id: event.id,

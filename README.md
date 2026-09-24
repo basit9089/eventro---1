@@ -263,6 +263,25 @@ Timezones are validated against Node's built-in IANA database.
 `endAt` must be strictly after `startAt`. Tags are stored lowercase,
 trimmed, deduplicated, and capped at 20 per event.
 
+### Editing and ownership
+
+`PATCH` and `DELETE` on `/events/:id` require the caller to be the
+event's host, or an `ADMIN`. A `HOST` trying to modify another host's
+event gets `403 Forbidden`; a missing event returns `404`.
+
+Immutable fields are not on the update DTO, so any request that tries
+to include `id`, `code`, `hostId`, `status`, `createdAt`, or
+`updatedAt` is rejected with `400` before the handler runs.
+
+Status changes go through their own endpoint — `POST /events/:id/publish`
+— which enforces the DRAFT → PUBLISHED transition and its rules
+(e.g. `startAt` must be in the future). Generic PATCH does not accept
+`status`.
+
+`DELETE` is currently a hard delete. Once tickets exist (Phase 33+),
+this must change to a soft-cancel (`status = CANCELLED`) so buyers are
+not stranded — flagged for that phase.
+
 ## API endpoints
 
 | Method | Path | Auth | Notes |
@@ -275,7 +294,10 @@ trimmed, deduplicated, and capped at 20 per event.
 | GET | `/auth/me` | Bearer | Returns the current user. |
 | POST | `/auth/become-host` | Bearer | Upgrades the caller from USER to HOST. Idempotent. Returns the updated user. |
 | GET | `/admin/users` | Bearer + ADMIN role | Returns the most recent 100 users. |
-| POST | `/events` | Bearer + HOST/ADMIN | Body: `CreateEventDto`. Returns the created event. Always starts as `DRAFT`; `hostId` comes from the token. |
+| POST | `/events` | Bearer + HOST/ADMIN | Create a DRAFT event. `hostId` from the token. |
+| PATCH | `/events/:id` | Bearer + owner HOST/ADMIN | Partial update. Fields: title, description, categoryId, startAt, endAt, timezone, coverImageUrl, tags, venueName, address, latitude, longitude, visibility, minimumAge, rules. |
+| DELETE | `/events/:id` | Bearer + owner HOST/ADMIN | Hard delete. Returns `204`. |
+| POST | `/events/:id/publish` | Bearer + owner HOST/ADMIN | DRAFT → PUBLISHED. Idempotent. |
 
 ## Authentication model
 

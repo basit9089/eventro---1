@@ -18,7 +18,6 @@ import {
   MinLength,
 } from 'class-validator';
 
-import { IsAfter } from './validators/is-after.validator';
 import { IsIanaTimezone } from './validators/is-iana-timezone.validator';
 
 /**
@@ -69,8 +68,11 @@ export class CreateEventDto {
   @IsISO8601()
   startAt!: string;
 
+  // ISO 8601 here; the "endAt must be after startAt" rule is checked
+  // in EventsService, where the same code can validate both create
+  // and update (on update, we must merge the patch with the existing
+  // row before comparing).
   @IsISO8601()
-  @IsAfter('startAt')
   endAt!: string;
 
   // IANA identifier (e.g. "Africa/Lagos"). Validated against Node's
