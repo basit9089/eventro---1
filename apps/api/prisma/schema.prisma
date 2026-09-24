@@ -4,91 +4,84 @@
 // generate a type-safe client and to run migrations.
 
 generator client {
-  // Generates the TypeScript client that the API imports at runtime.
   provider = "prisma-client-js"
 }
 
 datasource db {
-  // The database engine. Postgres supports everything Eventra needs,
-  // including the PostGIS extension used from Phase 21 onward.
   provider = "postgresql"
-
-  // The connection string comes from the DATABASE_URL environment
-  // variable, loaded by the dotenv wrapper in package.json scripts
-  // (CLI) or by main.ts (runtime).
-  url = env("DATABASE_URL")
+  url      = env("DATABASE_URL")
 }
 
 // ---------------------------------------------------------------------------
-// Roles
+// Enums
 // ---------------------------------------------------------------------------
 
-// Every user has exactly one role. `USER` is the safe default for a
-// fresh registration. Host capability is granted by an admin or by a
-// host-upgrade flow in a later phase; enforcement of these values
-// (route guards, @Roles decorator) is Phase 10.
+// Every user has exactly one role. Enforcement of these values is in
+// Phase 10 (RolesGuard + @Roles decorator).
 enum UserRole {
   USER
   HOST
   ADMIN
 }
 
-// ---------------------------------------------------------------------------
-// Refresh tokens
-// ---------------------------------------------------------------------------
-
-// Why a refresh token can be revoked, for audit and debugging. A single
-// enum column is more useful than a boolean: it lets us answer
-// "how many tokens were revoked because of suspected theft?" later.
+// Why a refresh token can be revoked, for audit and debugging.
 enum RefreshTokenRevokedReason {
-  ROTATED         // Normal rotation - old token replaced by a new one.
-  LOGOUT          // User explicitly logged out.
-  REUSE_DETECTED  // A revoked token was presented again -> entire family revoked.
+  ROTATED
+  LOGOUT
+  REUSE_DETECTED
+}
+
+// Who can see a published event. See spec section 11.
+//
+//   PUBLIC    - appears in discovery for everyone.
+//   PRIVATE   - never appears in discovery; access is restricted to
+//               explicitly-invited users (the invite system arrives
+//               in a later phase).
+//   UNLISTED  - not shown in discovery, but reachable via direct
+//               link, event code, or QR code. "Know the link, get in."
+//
+// The backend enforces these rules; the frontend never filters them.
+enum EventVisibility {
+  PUBLIC
+  PRIVATE
+  UNLISTED
+}
+
+// Lifecycle state. Separate from visibility on purpose: a DRAFT
+// PUBLIC event is not visible to anyone except its host, and a
+// PUBLISHED PRIVATE event is visible only to invited users.
+//
+//   DRAFT      - being built, editable, invisible.
+//   PUBLISHED  - live; visibility rules apply.
+//   CANCELLED  - was published; retained for history, no new tickets.
+//
+// A "COMPLETED" state is deliberately NOT modelled: it is derivable
+// from `endAt < now()` and adding it would require a scheduled job to
+// flip the value, which is a runtime concern, not a schema one.
+enum EventStatus {
+  DRAFT
+  PUBLISHED
+  CANCELLED
 }
 
 // ---------------------------------------------------------------------------
 // User
 // ---------------------------------------------------------------------------
 
-// The authentication record for a person. Deliberately minimal:
-// profile data (display name, avatar, bio) lives in a separate
-// Profile model added in Phase 47, per section 33 of the spec.
 model User {
-  // UUID primary key. UUIDs avoid leaking user count and are safe
-  // to expose in URLs. Generated client-side by Prisma via `uuid()`.
   id           String   @id @default(uuid())
-
-  // Login identifier. Lowercased before insert (Phase 6) so "A@x.com"
-  // and "a@x.com" cannot both exist. The @unique constraint is the
-  // database-level guarantee; application code must not rely on
-  // checking first (that's a race).
   email        String   @unique
-
-  // The password hash, never the password itself. Hashing is added
-  // in Phase 6; Phase 9 hardens parameters and policy. The column
-  // name makes the contract explicit: whatever is stored here is a
-  // hash, and callers must never treat it as a plaintext password.
   passwordHash String
-
-  // See UserRole above. Defaults to USER for every new registration.
   role         UserRole @default(USER)
-
-  // Timestamps. Prisma manages both automatically:
-  //   createdAt: set once on insert.
-  //   updatedAt: refreshed on every update.
-  // Stored as UTC (Postgres `timestamptz`); display-side timezones
-  // are handled in the application layer, per section 43.
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  // Reverse relation for the RefreshToken model below. When a user is
-  // deleted, their refresh tokens go with them (see onDelete: Cascade
-  // on the other side).
   refreshTokens RefreshToken[]
 
-  // Explicit table name. Postgres convention is lowercase plural;
-  // the default would be a quoted "User" table, which is uglier and
-  // trips up hand-written SQL.
+  // Every event this user hosts. Reverse of Event.host. Not named,
+  // because there is only one User->Event relation so far.
+  hostedEvents Event[]
+
   @@map("users")
 }
 
@@ -96,46 +89,172 @@ model User {
 // RefreshToken
 // ---------------------------------------------------------------------------
 
-// A long-lived credential the client exchanges for a new access token
-// when the current one expires. Design notes:
-//
-//   - We store the SHA-256 HASH of the token, never the plaintext.
-//     If the database leaks, the stolen rows cannot be used to log in.
-//
-//   - `familyId` groups every token descended from one login. Rotation
-//     replaces the token but keeps the family. Reuse detection revokes
-//     the entire family at once.
-//
-//   - `revokedAt` is a nullable timestamp, not a boolean. A timestamp
-//     tells us *when* the revocation happened, which a boolean cannot.
-//
-//   - There is no `updatedAt`. Refresh tokens are never updated after
-//     creation except to set `revokedAt`, once.
 model RefreshToken {
   id            String   @id @default(uuid())
   userId        String
   user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  // SHA-256 hex digest of the plaintext token. @unique so lookup is
-  // an index hit and duplicates are impossible at the DB level.
   tokenHash     String   @unique
-
-  // Groups all rotated descendants of one login. Random UUID per login.
   familyId      String
-
   expiresAt     DateTime
-
-  // Null while active. Set exactly once, on rotation, logout, or reuse.
   revokedAt     DateTime?
   revokedReason RefreshTokenRevokedReason?
 
   createdAt     DateTime @default(now())
 
-  // Indexes for the two queries we actually run:
-  //   - "revoke every active token in family X"      -> familyId
-  //   - "list a user's sessions" (future feature)    -> userId
-  // The tokenHash lookup uses the @unique index above.
   @@index([familyId])
   @@index([userId])
   @@map("refresh_tokens")
+}
+
+// ---------------------------------------------------------------------------
+// EventCategory
+// ---------------------------------------------------------------------------
+
+// A curated list of event categories. Managed by admins (endpoints
+// arrive in a later phase). Seeded with a starter set from the spec
+// (Parties, Seminars, Conferences, Concerts, Meetups, Other).
+model EventCategory {
+  id        String   @id @default(uuid())
+
+  // Display name ("Parties"). @unique so a duplicate cannot be added
+  // by mistake, even through a raw SQL insert.
+  name      String   @unique @db.VarChar(50)
+
+  // URL-safe identifier ("parties"). Used in frontend routes and
+  // filter query strings so they do not depend on the display name.
+  slug      String   @unique @db.VarChar(50)
+
+  // Controls the order categories appear in a filter list. Lower
+  // first. Default 0 so a new category does not need to set one.
+  sortOrder Int      @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // The events that belong to this category.
+  events    Event[]
+
+  @@map("event_categories")
+}
+
+// ---------------------------------------------------------------------------
+// Event
+// ---------------------------------------------------------------------------
+
+model Event {
+  // ---- Identity --------------------------------------------------------
+
+  id           String  @id @default(uuid())
+
+  // The 5-digit code from section 14, used for shareable direct
+  // access ("visit eventra.app/e/48213"). Unique so lookup is
+  // unambiguous. Generation happens in Phase 13 (Create event).
+  // VarChar(5) enforces the format at the database level.
+  code         String  @unique @db.VarChar(5)
+
+  // ---- Ownership -------------------------------------------------------
+
+  hostId       String
+  // onDelete: Cascade - if a user is deleted, their events go with
+  // them. This is a product decision (see the flagged item in
+  // "Dependencies"). It can change to Restrict if events ever need
+  // to survive their host.
+  host         User    @relation(fields: [hostId], references: [id], onDelete: Cascade)
+
+  categoryId   String
+  // onDelete: Restrict - the database refuses to delete a category
+  // that still has events. That is the safe default; the delete
+  // endpoint (future admin phase) will present a clear error.
+  category     EventCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+
+  // ---- Content ---------------------------------------------------------
+
+  // Bounded so a rogue client cannot insert a novel-length title.
+  // 150 chars matches common browser tab-title truncation.
+  title        String  @db.VarChar(150)
+
+  // Free-form, potentially long. Prisma maps plain String to Postgres
+  // `text`, which has no length limit.
+  description  String
+
+  // S3 key / public URL for the cover image. Nullable because an
+  // event can be saved as a draft without an image; publishing
+  // enforces it in Phase 13's service layer.
+  coverImageUrl String?
+
+  // Postgres native array of lowercase tag strings. Filtering is
+  // `tags has 'music'`. If tags grow metadata (tag pages, tag
+  // stats), this column is replaced by a proper Tag model with a
+  // data migration - see the phase explanation.
+  tags         String[] @default([])
+
+  // ---- Schedule --------------------------------------------------------
+
+  // UTC instant the event starts. The event's own timezone is stored
+  // separately below; this timestamp is only for ordering and math.
+  startAt      DateTime
+
+  // UTC instant the event ends. Must be >= startAt; enforced in the
+  // service layer, not the database (Postgres CHECK constraints are
+  // possible but add migration complexity for one rule).
+  endAt        DateTime
+
+  // IANA timezone identifier ("Africa/Lagos", "Europe/London").
+  // Used only for display and for scheduling reminders in the
+  // user's local time. Never used to store timestamps.
+  timezone     String  @db.VarChar(64)
+
+  // ---- Location --------------------------------------------------------
+
+  // Human-readable venue name ("The Grand Ballroom").
+  venueName    String? @db.VarChar(200)
+
+  // Full address as a single string. Structured addresses (country,
+  // region, city, postcode) are deliberately NOT modelled yet -
+  // nothing needs them, and adding them later is a separate
+  // migration.
+  address      String? @db.VarChar(500)
+
+  // Coordinates. Float, not Decimal: coordinates are continuous, and
+  // PostGIS (added in Phase 21) uses double precision internally.
+  // Nullable because an online-only event or a draft may not have
+  // coordinates yet.
+  latitude     Float?
+  longitude    Float?
+
+  // ---- Access and policy ----------------------------------------------
+
+  visibility   EventVisibility @default(PUBLIC)
+  status       EventStatus     @default(DRAFT)
+
+  // Minimum attendee age, if any. Nullable; null means no restriction.
+  minimumAge   Int?
+
+  // Free-form rules ("No outside food. Doors close at 22:00.").
+  rules        String?
+
+  // ---- Timestamps ------------------------------------------------------
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // ---- Indexes ---------------------------------------------------------
+  //
+  // Each index here corresponds to a query that a later phase will
+  // run in a hot path. Adding them now means those queries are fast
+  // from the day they land, with no follow-up migration.
+
+  // "Show this host's events" (host dashboard, Phase 58).
+  @@index([hostId])
+
+  // "Show events in this category" (discovery filter, Phase 20).
+  @@index([categoryId])
+
+  // The discovery query from section 12: PUBLISHED + PUBLIC, sorted
+  // by startAt. Column order matters: the enum filters first
+  // (they eliminate most rows), then the range/sort column.
+  @@index([status, visibility, startAt])
+
+  @@map("events")
 }

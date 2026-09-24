@@ -219,6 +219,34 @@ pnpm --filter @eventra/api prisma:smoke
 It creates a temporary user, reads it back, updates it, deletes it,
 and reports success. The database is left exactly as it found it.
 
+## Domain models
+
+The Prisma schema in `apps/api/prisma/schema.prisma` defines the
+Eventra domain. The core models:
+
+| Model | Purpose |
+| --- | --- |
+| `User` | Authentication record. Role: USER, HOST, or ADMIN. |
+| `RefreshToken` | Long-lived credential for `POST /auth/refresh`. Stored as SHA-256 hashes. |
+| `EventCategory` | Curated list of categories (Parties, Seminars, ...). |
+| `Event` | The core domain object. Owned by a host, belongs to one category. |
+
+`Event` carries the fields from §10 of the spec: title, description,
+cover image, category, tags, start/end times, timezone, venue and
+coordinates, visibility (public/private/unlisted), lifecycle status
+(draft/published/cancelled), minimum age, and rules.
+
+### Seed data
+
+Starter categories are seeded from `apps/api/prisma/seed.mjs`. Run:
+
+```bash
+pnpm --filter @eventra/api prisma:seed
+```
+
+Idempotent — safe to run any number of times. Production runs it once
+after `prisma migrate deploy`.
+
 ## API endpoints
 
 | Method | Path | Auth | Notes |
