@@ -17,6 +17,7 @@ import {
 
 import type { AuthenticatedUser } from '../auth/types';
 import { PrismaService } from '../prisma/prisma.service';
+import { canViewEvent } from './event-visibility.policy';
 import type { CreateEventDto } from './dto/create-event.dto';
 import type { UpdateEventDto } from './dto/update-event.dto';
 import { generateEventCode } from './event-code.generator';
@@ -257,6 +258,71 @@ export class EventsService {
 
     this.logger.log(`Event ${eventId} published by user ${user.id}.`);
     return this.toResponse(updated);
+  }
+
+  // -------------------------------------------------------------------------
+  // Read (Phase 15)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Load an event by id, subject to the read-visibility policy.
+   *
+   * `viewer` is optional: anonymous visitors may call this, in which
+   * case only events visible to the world are returned.
+   *
+   * On denial, returns the same 404 as a missing event so the
+   * existence of a private or draft event is not revealed to a
+   * non-owner. This is different from Phase 14's management routes,
+   * where a wrong-owner attempt returns 403 - see the phase
+   * explanation for why.
+   */
+  async findById(
+    id: string,
+    viewer?: AuthenticatedUser,
+  ): Promise<EventResponse> {
+    return this.findVisibleEvent({ id }, viewer);
+  }
+
+  /**
+   * Load an event by its 5-digit code, subject to the same policy.
+   *
+   * Codes are the primary way unlisted events are shared (§14). A
+   * caller who has the code has already been given access by the
+   * host; the policy check here is what makes that meaningful.
+   */
+  async findByCode(
+    code: string,
+    viewer?: AuthenticatedUser,
+  ): Promise<EventResponse> {
+    return this.findVisibleEvent({ code }, viewer);
+  }
+
+  /**
+   * Shared loader for the two read endpoints. Takes a Prisma
+   * unique-where input so both callers supply their own lookup key
+   * and share the visibility check, the 404-on-miss, the 404-on-
+   * deny, and the response mapping.
+   */
+  private async findVisibleEvent(
+    where: Prisma.EventWhereUniqueInput,
+    viewer: AuthenticatedUser | undefined,
+  ): Promise<EventResponse> {
+    const event = await this.prisma.event.findUnique({
+      where,
+      include: EVENT_INCLUDE,
+    });
+
+    if (!event) {
+      throw new NotFoundException('Event not found.');
+    }
+
+    if (!canViewEvent(event, viewer)) {
+      // Same 404 as a missing event, deliberately. The caller learns
+      // nothing about whether the event exists.
+      throw new NotFoundException('Event not found.');
+    }
+
+    return this.toResponse(event);
   }
 
   // -------------------------------------------------------------------------

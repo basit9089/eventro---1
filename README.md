@@ -282,6 +282,30 @@ Status changes go through their own endpoint — `POST /events/:id/publish`
 this must change to a soft-cancel (`status = CANCELLED`) so buyers are
 not stranded — flagged for that phase.
 
+### Read visibility
+
+Three visibility values are supported (`PUBLIC`, `PRIVATE`, `UNLISTED`)
+and two lifecycle states gate them (`DRAFT`, `PUBLISHED`,
+`CANCELLED`). The rules, enforced in `event-visibility.policy.ts`:
+
+| Viewer | DRAFT | PUBLISHED PUBLIC | PUBLISHED UNLISTED | PUBLISHED PRIVATE | CANCELLED |
+| --- | --- | --- | --- | --- | --- |
+| Owner or admin | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Anyone else | ❌ 404 | ✅ | ✅ | ❌ 404 | ✅ |
+
+- **Cancelled events are visible.** A bookmarked link should show a
+  cancellation notice, not a 404.
+- **Private events are only visible to their host and admins** until
+  the invitation system exists. This is a deliberate deferral, not an
+  oversight — the policy module is where the invite check will go.
+- **Denied reads return `404`, not `403`.** Non-owners must not be
+  able to distinguish "this event doesn't exist" from "this event
+  exists but you can't see it". This differs from management routes,
+  where a wrong-owner attempt correctly returns `403`.
+- **Optional auth is not a soft auth check.** If a client supplies a
+  bearer token and it is invalid, the API returns `401` even on these
+  routes. The client should refresh and retry.
+
 ## API endpoints
 
 | Method | Path | Auth | Notes |
@@ -298,6 +322,8 @@ not stranded — flagged for that phase.
 | PATCH | `/events/:id` | Bearer + owner HOST/ADMIN | Partial update. Fields: title, description, categoryId, startAt, endAt, timezone, coverImageUrl, tags, venueName, address, latitude, longitude, visibility, minimumAge, rules. |
 | DELETE | `/events/:id` | Bearer + owner HOST/ADMIN | Hard delete. Returns `204`. |
 | POST | `/events/:id/publish` | Bearer + owner HOST/ADMIN | DRAFT → PUBLISHED. Idempotent. |
+| GET | `/events/:id` | Optional bearer | Returns the event if the caller may see it. Denied reads return `404` (same as missing). |
+| GET | `/events/by-code/:code` | Optional bearer | Same rules, looked up by 5-digit code. |
 
 ## Authentication model
 

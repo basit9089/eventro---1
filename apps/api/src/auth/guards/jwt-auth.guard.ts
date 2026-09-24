@@ -8,6 +8,7 @@ import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import type { Request } from 'express';
 
+import { OPTIONAL_AUTH_KEY } from '../decorators/optional-auth.decorator';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 import type { AuthenticatedUser, JwtPayload } from '../types';
 
@@ -19,14 +20,16 @@ export interface RequestWithUser extends Request {
  * Verifies a `Authorization: Bearer <token>` header and, if valid,
  * attaches the user to the request.
  *
- * Registered GLOBALLY in AppModule, so every route in the app runs
- * through this guard unless explicitly marked @Public(). This is a
- * default-deny model: forgetting to add protection is impossible;
- * you must actively opt out.
+ * Registered GLOBALLY in AppModule. Three auth modes, chosen by
+ * decorator on the handler or controller:
  *
- * Every failure mode throws the same 401 with the same message:
- * missing header, wrong scheme, malformed token, bad signature,
- * expired token. An attacker cannot distinguish them.
+ *   @Public()       -> allow, never inspect the token, no user attached.
+ *   @OptionalAuth() -> allow if no token; attach user if valid token;
+ *                      401 if an invalid token was supplied.
+ *   (default)       -> 401 unless a valid token is supplied.
+ *
+ * Every failure returns the same 401 with the same message, so an
+ * attacker cannot distinguish failure modes.
  */
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
@@ -36,22 +39,27 @@ export class JwtAuthGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    // Check @Public() first. getAllAndOverride checks the handler
-    // before the class, so a method-level @Public() wins over a
-    // controller-level requirement.
-    //
-    // This check is why the guard is safe to register globally:
-    // every existing public endpoint can opt out with one decorator.
+    // 1. @Public() short-circuits everything. A public route never
+    //    inspects the token, so an invalid one on a public route
+    //    cannot cause a 401 - the request is anonymous by definition.
     const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
       context.getHandler(),
       context.getClass(),
     ]);
     if (isPublic) return true;
 
+    // 2. @OptionalAuth() flips the "missing token" branch from deny
+    //    to allow. All other behaviour is identical.
+    const isOptional = this.reflector.getAllAndOverride<boolean>(
+      OPTIONAL_AUTH_KEY,
+      [context.getHandler(), context.getClass()],
+    );
+
     const request = context.switchToHttp().getRequest<RequestWithUser>();
     const token = this.extractBearerToken(request);
 
     if (!token) {
+      if (isOptional) return true;
       throw new UnauthorizedException('Missing or invalid token.');
     }
 
@@ -66,8 +74,9 @@ export class JwtAuthGuard implements CanActivate {
 
       return true;
     } catch {
-      // Swallow the specific cause (expired, bad signature, ...).
-      // The client sees the same message for every failure.
+      // A token was supplied and it failed verification. Even on an
+      // optional-auth route, this is an error - see the decorator's
+      // doc comment for the full reasoning.
       throw new UnauthorizedException('Missing or invalid token.');
     }
   }
