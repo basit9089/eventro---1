@@ -374,6 +374,57 @@ changes, discard the cursor.
 An empty or whitespace-only `q` is treated as "no search" — the
 request returns the normal discovery list.
 
+### Category and tag filters
+
+`GET /events` accepts three additional filter parameters. All combine
+as AND — an event must match every filter supplied.
+
+| Parameter | Example | Behaviour |
+| --- | --- | --- |
+| `category` | `?category=parties` | Exact slug match against `event_categories`. Case-insensitive. **Unknown slugs return `400`.** |
+| `tag` | `?tag=afrobeats` | Membership in `events.tags`. Case-insensitive (tags are stored lowercase). **Unknown tags return an empty list.** |
+| `q` | `?q=jazz` | Full-text search (Phase 18). |
+
+Examples:
+
+```bash
+# Just parties.
+curl 'http://localhost:3001/events?category=parties'
+
+# Afrobeats-tagged events.
+curl 'http://localhost:3001/events?tag=afrobeats'
+
+# Concerts tagged live, matching "jazz".
+curl 'http://localhost:3001/events?category=concerts&tag=live&q=jazz'
+```
+
+Filters compose with cursor pagination. When any filter changes,
+discard the cursor — the cursor is a position within one specific
+result set.
+
+### Taxonomies
+
+```bash
+curl 'http://localhost:3001/categories'
+# { "items": [ { "id": "...", "name": "Parties", "slug": "parties" }, ... ] }
+
+curl 'http://localhost:3001/tags'
+# { "items": [ { "tag": "afrobeats", "eventCount": 42 }, ... ] }
+```
+
+`/tags` reflects only **live public events** (published, public,
+future end time) — the same rule as discovery. Cancelled, past, and
+unlisted events do not contribute tags.
+
+### Tags remain a `String[]` column
+
+Tags are stored as a Postgres `text[]` on `events`, with a GIN index.
+There is deliberately **no `Tag` model**. See Phase 19's design note
+in the codebase for the full reasoning; the summary is that none of
+the capabilities a `Tag` model would add (renaming, metadata, tag
+pages, foreign-key integrity) are on the roadmap, and the current
+design handles every query the API needs.
+
 ### Viewer context
 
 Every `EventResponse` includes a `viewer` object:
@@ -413,7 +464,9 @@ Used by the "Newest" sort in Phase 23 and by any UI that shows
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | GET | `/health` | none | Uptime / smoke check. Marked `@Public()`. |
-| GET | `/events` | none | Public discovery list. Query: `limit` (1–50, default 20), `cursor`, `q` (full-text search). Returns `{ items, nextCursor }`. |
+| GET | `/events` | none | Public discovery list. Query: `limit`, `cursor`, `q`, `category` (slug), `tag`. Returns `{ items, nextCursor }`. |
+| GET | `/categories` | none | List of event categories, in sort order. |
+| GET | `/tags` | none | Top 100 tags used by live public events, with counts. |
 | POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |
 | POST | `/auth/login` | none | Body: `{ email, password }`. Returns `{ user, accessToken, refreshToken }`. |
 | POST | `/auth/refresh` | none | Body: `{ refreshToken }`. Returns a fresh `{ user, accessToken, refreshToken }`. |

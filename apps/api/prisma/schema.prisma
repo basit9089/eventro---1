@@ -286,6 +286,15 @@ model Event {
   // (they eliminate most rows), then the range/sort column.
   @@index([status, visibility, startAt])
 
+  // GIN index on `tags`. Required for the `tags @> ARRAY['x']` filter
+  // added in Phase 19 (GET /events?tag=...). Without this, filtering
+  // by tag is a sequential scan on the whole table.
+  //
+  // GIN is the correct index type for a Postgres array: it indexes
+  // each element, so `@>` (contains) uses the index rather than
+  // scanning.
+  @@index([tags], type: Gin)
+
   // GIN index on searchVector. This is what makes `searchVector @@
   // websearch_to_tsquery(...)` fast - without it, every search
   // would be a sequential scan.

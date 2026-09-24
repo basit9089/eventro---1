@@ -10,15 +10,14 @@ import {
 
 export const MAX_LIST_LIMIT = 50;
 
-/**
- * Trim leading and trailing whitespace from string inputs.
- * Runs before validation, so @MaxLength sees the trimmed value.
- */
 const trimString = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
 
 /**
  * Query parameters for GET /events.
+ *
+ * All filters (q, category, tag) compose as AND. An event must match
+ * every supplied filter to be returned.
  */
 export class ListEventsQueryDto {
   @IsOptional()
@@ -28,37 +27,42 @@ export class ListEventsQueryDto {
   @Max(MAX_LIST_LIMIT)
   limit?: number;
 
-  /**
-   * Opaque pagination token. See Phase 17.
-   */
   @IsOptional()
   @IsString()
   @MaxLength(500)
   cursor?: string;
 
-  /**
-   * Free-text search query.
-   *
-   * When present and non-empty, results are restricted to events whose
-   * search vector matches. Uses Postgres `websearch_to_tsquery`, which
-   * understands:
-   *
-   *   "afrobeats lagos"       both terms must match (AND)
-   *   '"live band"'           exact phrase
-   *   "afrobeats -cover"      afrobeats, but not cover
-   *   "afrobeats or amapiano" either term
-   *
-   * 200 characters is a generous upper bound for a search box; the
-   * frontend should cap it lower (typically 100).
-   *
-   * An empty string (or a string of only whitespace) is treated as
-   * "no search" - the request returns the normal discovery list.
-   * This is friendlier than rejecting it, and it matches what a user
-   * expects when they clear the search box.
-   */
   @IsOptional()
   @Transform(trimString)
   @IsString()
   @MaxLength(200)
   q?: string;
+
+  /**
+   * Category slug (e.g. "parties"). Matched case-insensitively against
+   * `event_categories.slug`. Unlike `tag`, the slug must exist: a bad
+   * value returns 400 with a specific message, not an empty list.
+   *
+   * Why 400 for a bad category but 200-empty for a bad tag:
+   *   Categories are a closed, server-curated list - a client that
+   *   sends an unknown slug has a bug worth surfacing.
+   *   Tags are freeform user input - a search for "xyz-random-tag"
+   *   that finds nothing is a legitimate, informative result.
+   */
+  @IsOptional()
+  @Transform(trimString)
+  @IsString()
+  @MaxLength(50)
+  category?: string;
+
+  /**
+   * Tag name (e.g. "afrobeats"). Matched case-insensitively against
+   * stored tags, which are always lowercase (Phase 13's
+   * normalizeTags). 30-char cap matches the write-side limit.
+   */
+  @IsOptional()
+  @Transform(trimString)
+  @IsString()
+  @MaxLength(30)
+  tag?: string;
 }

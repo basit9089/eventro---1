@@ -188,60 +188,70 @@ export class EventsService {
   /**
    * Paginated public discovery list.
    *
-   * Two code paths:
-   *   - No `q` (or empty after trim):  the Phase 17 Prisma-native path.
-   *   - `q` present:                    a raw tsvector search path.
+   * Filters compose as AND:
+   *   - q         full-text search on title + description
+   *   - category  exact slug match against event_categories
+   *   - tag       membership in the events.tags array
    *
-   * Both paths return the same shape, use the same cursor format, and
-   * apply the same visibility / future-date filters. The only
-   * difference is how rows are selected.
+   * Category resolution happens here (one extra query) so a bad slug
+   * produces a clean 400 instead of a silent empty result. Tags are
+   * freeform; a tag that matches nothing returns an empty list.
    */
   async list(query: ListEventsQueryDto): Promise<EventListResponse> {
     const limit = Math.min(query.limit ?? DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
     const cursor = query.cursor ? this.decodeCursor(query.cursor) : null;
     const q = query.q?.trim();
 
-    if (q && q.length > 0) {
-      return this.listWithSearch(q, limit, cursor);
+    // Resolve category slug -> id.
+    let categoryId: string | undefined;
+    if (query.category) {
+      const category = await this.prisma.eventCategory.findUnique({
+        where: { slug: query.category.toLowerCase() },
+        select: { id: true },
+      });
+      if (!category) {
+        throw new BadRequestException(`Unknown category: ${query.category}`);
+      }
+      categoryId = category.id;
     }
-    return this.listWithoutSearch(limit, cursor);
+
+    // Normalize tag: stored tags are lowercase (Phase 13).
+    const tag = query.tag?.toLowerCase();
+
+    if (q && q.length > 0) {
+      return this.listWithSearch(q, limit, cursor, categoryId, tag);
+    }
+    return this.listWithoutSearch(limit, cursor, categoryId, tag);
   }
 
   /**
    * Discovery list with no search term. Straight Prisma query.
-   * This is the Phase 17 code, unchanged.
+   * The optional category and tag filters apply as additional
+   * top-level AND clauses.
    */
   private async listWithoutSearch(
     limit: number,
     cursor: { startAt: Date; id: string } | null,
+    categoryId: string | undefined,
+    tag: string | undefined,
   ): Promise<EventListResponse> {
-    // Build the where clause by ANDing three things:
-    //   1. The discovery visibility rule (from Phase 15).
-    //   2. The "not yet ended" filter.
-    //   3. The cursor filter, if the client supplied one.
-    //
-    // Prisma ANDs top-level keys together, so the OR for the cursor
-    // is a sub-clause that runs inside the AND.
     const where: Prisma.EventWhereInput = {
       ...DISCOVERY_VISIBILITY_FILTER,
       endAt: { gt: new Date() },
-      ...(cursor
-        ? {
-            OR: [
-              // Strictly after the cursor's start time.
-              { startAt: { gt: cursor.startAt } },
-              // Or the same start time but a greater id, which breaks
-              // the tie deterministically. Without this second branch,
-              // two events with identical startAt values could be
-              // skipped or repeated across page boundaries.
-              { startAt: cursor.startAt, id: { gt: cursor.id } },
-            ],
-          }
-        : {}),
     };
 
-    // Fetch one extra row to learn whether more remain without a
-    // second COUNT query. This is the standard "limit + 1" pattern.
+    if (categoryId) where.categoryId = categoryId;
+    // Prisma's `has` maps to Postgres's `@>` operator, which the GIN
+    // index on `tags` accelerates.
+    if (tag) where.tags = { has: tag };
+
+    if (cursor) {
+      where.OR = [
+        { startAt: { gt: cursor.startAt } },
+        { startAt: cursor.startAt, id: { gt: cursor.id } },
+      ];
+    }
+
     const rows = await this.prisma.event.findMany({
       where,
       orderBy: [{ startAt: 'asc' }, { id: 'asc' }],
@@ -260,35 +270,39 @@ export class EventsService {
   }
 
   /**
-   * Discovery list restricted by a full-text search term.
+   * Discovery list restricted by a full-text search term, optionally
+   * combined with category and tag filters.
    *
-   * Why a raw query: Prisma's query builder cannot express
-   * `searchVector @@ websearch_to_tsquery(...)`. The tagged template
-   * form of `$queryRaw` parameterizes every value, so the input `q`
-   * is not at risk of SQL injection.
+   * The raw query selects ids only; Prisma hydrates the rows. See
+   * Phase 18 for the full reasoning on this split.
    *
-   * The flow:
-   *   1. Raw SELECT of `(id, startAt)` for matching rows, applying
-   *      visibility, future-date, and cursor filters, ordered by the
-   *      same `(startAt, id)` key as the non-search path, and
-   *      LIMIT ${limit + 1}.
-   *   2. Prisma findMany on those ids to hydrate relations and build
-   *      the full EventSummary objects.
-   *
-   * Step 1 is the expensive one; it uses the GIN index on
-   * searchVector. Step 2 is a cheap primary-key lookup on a small
-   * set of ids.
+   * Category and tag are applied inside the raw SQL because both are
+   * cheap equality/containment predicates that the query planner can
+   * combine with the GIN search index efficiently. Pushing them into
+   * the Prisma `id IN (...)` hydration step would be equivalent but
+   * slower for large match sets.
    */
   private async listWithSearch(
     q: string,
     limit: number,
     cursor: { startAt: Date; id: string } | null,
+    categoryId: string | undefined,
+    tag: string | undefined,
   ): Promise<EventListResponse> {
-    // The cursor fragment is a SQL fragment, not a value. Prisma
-    // interpolates it as raw SQL but parameterizes any values inside
-    // it (${cursor.startAt} and ${cursor.id} below are parameterized).
     const cursorFragment = cursor
       ? Prisma.sql`AND ("startAt" > ${cursor.startAt} OR ("startAt" = ${cursor.startAt} AND "id" > ${cursor.id}))`
+      : Prisma.empty;
+
+    const categoryFragment = categoryId
+      ? Prisma.sql`AND "categoryId" = ${categoryId}`
+      : Prisma.empty;
+
+    // `tags @> ARRAY[${tag}]::text[]` is the Postgres array containment
+    // operator. `@>` means "left side contains right side as a
+    // sub-array"; with a single-element right side it is equivalent to
+    // "array contains this element". Uses the GIN index on `tags`.
+    const tagFragment = tag
+      ? Prisma.sql`AND "tags" @> ARRAY[${tag}]::text[]`
       : Prisma.empty;
 
     const idRows = await this.prisma.$queryRaw<{ id: string; startAt: Date }[]>`
@@ -297,6 +311,8 @@ export class EventsService {
         AND "status" = 'PUBLISHED'::"EventStatus"
         AND "visibility" = 'PUBLIC'::"EventVisibility"
         AND "endAt" > now()
+        ${categoryFragment}
+        ${tagFragment}
         ${cursorFragment}
       ORDER BY "startAt" ASC, "id" ASC
       LIMIT ${limit + 1}
@@ -311,16 +327,10 @@ export class EventsService {
 
     const events = await this.prisma.event.findMany({
       where: { id: { in: pageRows.map((r) => r.id) } },
-      // Same order as the raw query, so the hydrated array is in the
-      // same sequence as the ids we selected.
       orderBy: [{ startAt: 'asc' }, { id: 'asc' }],
       include: EVENT_INCLUDE,
     });
 
-    // Build the cursor from the last raw row, not from the last
-    // hydrated event: a race with a concurrent delete could make the
-    // two diverge, and the raw row is the authoritative position in
-    // the underlying sort order.
     const lastRow = pageRows[pageRows.length - 1];
 
     return {
