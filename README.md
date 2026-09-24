@@ -257,6 +257,7 @@ after `prisma migrate deploy`.
 | POST | `/auth/refresh` | none | Body: `{ refreshToken }`. Returns a fresh `{ user, accessToken, refreshToken }`. |
 | POST | `/auth/logout` | none | Body: `{ refreshToken }`. Returns `204`. |
 | GET | `/auth/me` | Bearer | Returns the current user. |
+| POST | `/auth/become-host` | Bearer | Upgrades the caller from USER to HOST. Idempotent. Returns the updated user. |
 | GET | `/admin/users` | Bearer + ADMIN role | Returns the most recent 100 users. |
 
 ## Authentication model
@@ -282,6 +283,22 @@ Role changes take effect for a client when their access token is
 refreshed (at most 15 minutes after the change). This is the standard
 trade-off of stateless JWTs and is why access-token lifetimes are
 short.
+
+### Becoming a host
+
+Any authenticated user can call `POST /auth/become-host` to gain the
+`HOST` role. It is idempotent and never downgrades an `ADMIN`.
+
+Host-only routes use the `@HostOnly()` decorator, which is shorthand
+for `@Roles(HOST, ADMIN)`. It answers **"is this user a host?"** — it
+does *not* answer **"does this user own this specific event?"**.
+Ownership is a per-resource check performed in the service layer and
+introduced in Phase 13 (Create event).
+
+After promoting yourself, the current access token still carries the
+old role. Call `POST /auth/refresh` to obtain a token that reflects
+the new one. This is the standard role-in-token trade-off described
+in the "Authentication model" section above.
 
 ## Branch model
 

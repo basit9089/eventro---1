@@ -71,4 +71,25 @@ export class AuthController {
   me(@CurrentUser() user: AuthenticatedUser): Promise<PublicUser> {
     return this.authService.findByIdOrFail(user.id);
   }
+
+  // POST /auth/become-host
+  //
+  // Upgrades the authenticated user to HOST. Idempotent: calling it
+  // as an existing HOST returns the current state, calling it as an
+  // ADMIN leaves the ADMIN role intact.
+  //
+  // Requires a token. The user id is taken from the token, never
+  // from the request body - a client must not be able to promote
+  // another user.
+  //
+  // The response body is the updated user. Note that the *caller's
+  // current access token still carries the old role* (this is the
+  // documented role-in-token trade-off from Phase 10). The client
+  // should call POST /auth/refresh after this to obtain a token that
+  // reflects the new role.
+  @Post('become-host')
+  @HttpCode(HttpStatus.OK)
+  becomeHost(@CurrentUser() user: AuthenticatedUser): Promise<PublicUser> {
+    return this.authService.becomeHost(user.id);
+  }
 }

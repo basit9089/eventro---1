@@ -7,11 +7,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import {
-  Prisma,
-  RefreshTokenRevokedReason,
-  type UserRole,
-} from '@prisma/client';
+import { Prisma, RefreshTokenRevokedReason, UserRole } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
 import type { LoginDto } from './dto/login.dto';
@@ -74,6 +70,52 @@ export class AuthService {
       }
       throw error;
     }
+  }
+
+  /**
+   * Upgrade a USER to HOST.
+   *
+   * Semantics:
+   *   - USER  -> HOST   (the normal case)
+   *   - HOST  -> no-op  (idempotent; returns current state)
+   *   - ADMIN -> no-op  (an admin must never be downgraded by
+   *                      calling this endpoint)
+   *
+   * Concurrency:
+   *   The update is a single `updateMany` with `role = USER` in the
+   *   WHERE clause. If an admin promotes the user to ADMIN at the
+   *   same moment, the update matches zero rows and we re-read the
+   *   current state. This is the same pattern as the refresh-token
+   *   rotation in Phase 8b.
+   *
+   * Why instant, not approval-gated:
+   *   Becoming a host is the event-platform equivalent of opening a
+   *   seller account. Requiring an admin to approve every host would
+   *   not scale and would gate a legitimate self-service action
+   *   behind a manual queue. Verification for specific capabilities
+   *   (large events, paid events) is a separate concern that arrives
+   *   with Phase 63 and gates the capability, not the role.
+   */
+  async becomeHost(userId: string): Promise<PublicUser> {
+    // Atomic upgrade: only fires if the user is still exactly USER.
+    const result = await this.prisma.user.updateMany({
+      where: { id: userId, role: UserRole.USER },
+      data: { role: UserRole.HOST },
+    });
+
+    if (result.count === 1) {
+      // Freshly upgraded. Log the id, not the email (§42).
+      this.logger.log(`User ${userId} upgraded from USER to HOST.`);
+    }
+    // result.count === 0 means either:
+    //   - the user is already HOST or ADMIN (benign, expected on a
+    //     second call), or
+    //   - the account was deleted between authentication and this
+    //     call (race).
+    // Either way, fall through to a re-read that returns the truth
+    // (or throws if the account is gone - reuse the Phase 8a method).
+
+    return this.findByIdOrFail(userId);
   }
 
   async login(dto: LoginDto): Promise<LoginResult> {
