@@ -533,37 +533,56 @@ curl 'http://localhost:3001/events?q=jazz&from=2026-10-01&sort=newest'
 When the sort (or any filter) changes, discard the cursor — a cursor
 issued under one sort is not meaningful under another.
 
-### Cursor format (v2)
+### Pagination contract
 
-Cursors changed in Phase 23, from v1 (which never shipped) to v2.
+Every paginated response looks like:
 
-**v1 (removed)**
+```json
+{ "items": [ ... ], "nextCursor": "eyJ..." }
+```
 
-v1 encoded `base64url( "<ISO startAt>|<id>" )` — a two-part token
-compressing the verdict (startAt, id). It no longer exists in the
-codebase.
+`nextCursor` is `null` when there are no more results. Pass the
+previous response's value as `?cursor=` to fetch the next page.
 
-**v2 (current)**
+**The cursor is valid for exactly one query.** It encodes:
 
-A v2 cursor is `base64url( "<sort>|<sort value>|<id>" )`, three
-parts:
+- the active sort key,
+- the position within that sort,
+- the row id used for tie-breaking,
+- a fingerprint of the filter set (search term, category, tag, date
+  range, nearby reference point).
 
-| Part | Value |
+The server verifies the sort and the fingerprint on every request.
+If either does not match, the request fails:
+
+| Error message | Meaning |
 | --- | --- |
-| `<sort>` | The sort that produced the cursor: `date`, `newest`, or `distance`. |
-| `<sort value>` | The order key of the last item — an ISO-8601 instant for `date`/`newest`, a bare number of metres for `distance`. |
-| `<id>` | The last item's id, the tie-breaker when sort values collide. |
+| `Invalid cursor.` | Malformed, or issued by an older version of the API. |
+| `Cursor does not match the active sort.` | Same filters, different `sort=`. |
+| `Cursor does not match the active filters.` | Same sort, different `q`, `category`, `tag`, `from`, `to`, `lat`, `lng`, or `radius`. |
 
-Validating the token:
+**Client rule:** discard the cursor whenever any query parameter
+other than `limit` changes. Changing `limit` mid-scroll is allowed —
+page size is not part of the cursor.
 
-- A well-formed token for the **wrong sort** returns
-  `400 Cursor does not match the active sort.`
-- A token that is not well-formed (too few parts, empty id, an
-  unparseable date, a non-numeric distance) returns
-  `400 Invalid cursor.`
+**Not part of the fingerprint:**
 
-A cursor is opaque to clients: treat it as an opaque string, send it
-back unchanged, and discard it whenever the query parameters change.
+- `limit` — page size may change freely.
+- The order of query parameters in the URL — only their resolved
+  values matter.
+- Cosmetic differences that resolve to the same value:
+  `?category=Parties` and `?category=parties` produce the same
+  fingerprint; a whitespace-padded `q` is trimmed before
+  fingerprinting.
+
+### Cursor format (v3)
+
+As of Phase 24, the cursor is
+`base64url("<sort>|<value>|<id>|<fingerprint>")`. This is a
+backwards-incompatible change from v2 (Phase 23) and from v1
+(Phase 17). Older cursors fail with `400 Invalid cursor.` — a
+clean pre-launch break, since a client should never cache a cursor
+across a parameter change anyway.
 
 ### Deferred: free/paid and price range filters
 

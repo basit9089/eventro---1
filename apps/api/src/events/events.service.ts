@@ -28,6 +28,7 @@ import {
   MAX_LIST_LIMIT,
   type SortKey,
 } from './dto/list-events-query.dto';
+import { computeFingerprint, decodeCursor, encodeCursor } from './cursor';
 import type { UpdateEventDto } from './dto/update-event.dto';
 import { generateEventCode } from './event-code.generator';
 
@@ -233,19 +234,37 @@ export class EventsService {
   /**
    * Paginated public discovery list.
    *
-   * Orchestration only: resolves the sort, resolves the filters,
-   * decodes the cursor, and dispatches to the appropriate query path.
+   * Orchestration only: resolves the sort and filters, computes the
+   * filter fingerprint, decodes the cursor against both, dispatches
+   * to the appropriate query path.
    */
   async list(query: ListEventsQueryDto): Promise<EventListResponse> {
     const limit = Math.min(query.limit ?? DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
     const sort: SortKey = query.sort ?? 'date';
     const filters = await this.resolveFilters(query, sort);
-
-    // Decode the cursor against the active sort. A cursor issued for
-    // a different sort is rejected rather than silently misread.
-    const cursor = query.cursor ? this.decodeCursor(query.cursor, sort) : null;
-
     const q = query.q?.trim() ?? '';
+
+    // The fingerprint is computed from the CURRENT request, before
+    // the cursor is decoded. Everything that determines which rows
+    // belong in the result set goes in: the search term, and every
+    // resolved filter. `limit` is deliberately excluded - a client
+    // may change page size mid-scroll without invalidating its
+    // cursor.
+    const fingerprint = computeFingerprint({
+      q,
+      categoryId: filters.categoryId,
+      tag: filters.tag,
+      from: filters.from,
+      to: filters.to,
+      near: filters.near,
+    });
+
+    // Decode against both the active sort and the current filter
+    // fingerprint. A cursor issued for a different sort or a
+    // different filter set is rejected rather than silently misread.
+    const cursor = query.cursor
+      ? decodeCursor(query.cursor, sort, fingerprint)
+      : null;
 
     // Raw SQL is required when Prisma cannot express the query:
     //   - full-text search           (searchVector @@ tsquery)
@@ -255,9 +274,9 @@ export class EventsService {
       q.length > 0 || filters.near !== undefined || sort === 'distance';
 
     if (needsRawPath) {
-      return this.listWithRawSql(q, limit, cursor, filters, sort);
+      return this.listWithRawSql(q, limit, cursor, filters, sort, fingerprint);
     }
-    return this.listWithPrisma(limit, cursor, filters, sort);
+    return this.listWithPrisma(limit, cursor, filters, sort, fingerprint);
   }
 
   /**
@@ -363,7 +382,8 @@ export class EventsService {
     limit: number,
     cursor: { value: Date | number; id: string } | null,
     filters: DiscoveryFilters,
-    sort: SortKey,
+    sort: 'date' | 'newest',
+    fingerprint: string,
   ): Promise<EventListResponse> {
     const where: Prisma.EventWhereInput = {
       ...DISCOVERY_VISIBILITY_FILTER,
@@ -419,16 +439,21 @@ export class EventsService {
       const page = hasMore ? rows.slice(0, limit) : rows;
       const lastRow = page[page.length - 1];
 
+      // Non-null: every discovery feed event is PUBLISHED (the
+      // status filter above guarantees it).
+      const nextCursor =
+        hasMore && lastRow
+          ? encodeCursor({
+              sort: 'newest',
+              value: lastRow.publishedAt!.toISOString(),
+              id: lastRow.id,
+              fingerprint,
+            })
+          : null;
+
       return {
         items: page.map((row) => this.toSummary(row, null)),
-        nextCursor:
-          hasMore && lastRow
-            ? this.encodeCursor({
-                sort,
-                value: lastRow.publishedAt as Date,
-                id: lastRow.id,
-              })
-            : null,
+        nextCursor,
       };
     }
 
@@ -444,16 +469,19 @@ export class EventsService {
     const page = hasMore ? rows.slice(0, limit) : rows;
     const lastRow = page[page.length - 1];
 
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeCursor({
+            sort: 'date',
+            value: lastRow.startAt.toISOString(),
+            id: lastRow.id,
+            fingerprint,
+          })
+        : null;
+
     return {
       items: page.map((row) => this.toSummary(row, null)),
-      nextCursor:
-        hasMore && lastRow
-          ? this.encodeCursor({
-              sort,
-              value: lastRow.startAt,
-              id: lastRow.id,
-            })
-          : null,
+      nextCursor,
     };
   }
 
@@ -484,6 +512,7 @@ export class EventsService {
     cursor: { value: Date | number; id: string } | null,
     filters: DiscoveryFilters,
     sort: SortKey,
+    fingerprint: string,
   ): Promise<EventListResponse> {
     const hasSearch = q.length > 0;
     const searchFragment = hasSearch
@@ -642,112 +671,40 @@ export class EventsService {
 
     const lastRow = rows[rows.length - 1];
 
+    let nextCursor: string | null = null;
+    if (hasMore && lastRow) {
+      if (sort === 'date') {
+        nextCursor = encodeCursor({
+          sort: 'date',
+          value: lastRow.startAt.toISOString(),
+          id: lastRow.id,
+          fingerprint,
+        });
+      } else if (sort === 'newest') {
+        // Non-null: the newestGuardFragment above rejected any row
+        // whose publishedAt is NULL.
+        nextCursor = encodeCursor({
+          sort: 'newest',
+          value: lastRow.publishedAt!.toISOString(),
+          id: lastRow.id,
+          fingerprint,
+        });
+      } else {
+        nextCursor = encodeCursor({
+          sort: 'distance',
+          value: lastRow.distance_m!,
+          id: lastRow.id,
+          fingerprint,
+        });
+      }
+    }
+
     return {
       items: orderedEvents.map((e) =>
         this.toSummary(e, distanceById.get(e.id) ?? null),
       ),
-      nextCursor:
-        hasMore && lastRow
-          ? this.encodeCursor({
-              sort,
-              value: lastRow.value,
-              id: lastRow.id,
-            })
-          : null,
+      nextCursor,
     };
-  }
-
-  /**
-   * Encode a cursor from the last row of a page.
-   *
-   * Format: base64url( "<sort>|<raw value>|<id>" ). The raw value is
-   * the sort key's natural serialization:
-   *
-   *   date      startAt.toISOString()   (a full ISO 8601 instant)
-   *   newest    publishedAt.toISOString()
-   *   distance  the distance in metres as a plain number
-   *
-   * base64url is URL-safe (no `+`, `/`, or `=` padding), so the
-   * token can be passed as a query parameter without escaping.
-   *
-   * The format is not a public contract. If a future phase changes
-   * the sort key, the encoding changes and old cursors become
-   * invalid - which is fine, because a client should discard its
-   * cursor whenever the query parameters change.
-   */
-  private encodeCursor(params: {
-    sort: SortKey;
-    value: Date | number;
-    id: string;
-  }): string {
-    const rawValue =
-      params.sort === 'distance'
-        ? `${params.value as number}`
-        : (params.value as Date).toISOString();
-
-    return Buffer.from(
-      `${params.sort}|${rawValue}|${params.id}`,
-      'utf8',
-    ).toString('base64url');
-  }
-
-  /**
-   * Decode a cursor from a client request.
-   *
-   * Throws BadRequestException on any malformed input. Two failure
-   * modes with distinct messages:
-   *
-   *   "Invalid cursor."       - malformed (fewer than 3 parts, empty
-   *                             id, an unparseable Date, or a
-   *                             non-numeric distance value)
-   *   "Cursor does not match the active sort." - well-formed but
-   *                             issued for a different sort
-   *
-   * A cursor is never "wrong", just stale - the client should
-   * discard it and re-issue the query. The two messages make it
-   * obvious which kind of staleness it is.
-   */
-  private decodeCursor(
-    cursor: string,
-    expectedSort: SortKey,
-  ): { value: Date | number; id: string } {
-    // Buffer.from with 'base64url' is lenient with malformed input -
-    // it decodes to garbage rather than throwing. So the validation
-    // below is where we catch bad cursors, not the decode step.
-    const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
-
-    const firstPipe = decoded.indexOf('|');
-    const secondPipe = decoded.indexOf('|', firstPipe + 1);
-    if (firstPipe === -1 || secondPipe === -1) {
-      throw new BadRequestException('Invalid cursor.');
-    }
-
-    const sort = decoded.slice(0, firstPipe);
-    const rawValue = decoded.slice(firstPipe + 1, secondPipe);
-    const id = decoded.slice(secondPipe + 1);
-
-    if (id.length === 0) {
-      throw new BadRequestException('Invalid cursor.');
-    }
-
-    if (sort !== expectedSort) {
-      throw new BadRequestException('Cursor does not match the active sort.');
-    }
-
-    let value: Date | number;
-    if (expectedSort === 'distance') {
-      value = Number(rawValue);
-      if (!Number.isFinite(value)) {
-        throw new BadRequestException('Invalid cursor.');
-      }
-    } else {
-      value = new Date(rawValue);
-      if (Number.isNaN(value.getTime())) {
-        throw new BadRequestException('Invalid cursor.');
-      }
-    }
-
-    return { value, id };
   }
 
   /**
