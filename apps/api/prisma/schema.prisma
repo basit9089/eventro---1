@@ -228,6 +228,20 @@ model Event {
   visibility   EventVisibility @default(PUBLIC)
   status       EventStatus     @default(DRAFT)
 
+  // UTC instant the event was first published. Null while DRAFT.
+  // Set exactly once by EventsService.publish() and never updated
+  // afterwards - a re-publish of a cancelled event is not a thing,
+  // and an idempotent re-call of publish on a live event must not
+  // change this value (that would falsify "when did this go live?").
+  //
+  // Used by:
+  //   - "Newest" sorting in Phase 23.
+  //   - A "published N days ago" label on the frontend.
+  //   - Anything that needs a stable "went live at" timestamp,
+  //     distinct from createdAt (draft created) and updatedAt
+  //     (last edit).
+  publishedAt  DateTime?
+
   // Minimum attendee age, if any. Nullable; null means no restriction.
   minimumAge   Int?
 

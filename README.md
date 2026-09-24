@@ -306,6 +306,40 @@ and two lifecycle states gate them (`DRAFT`, `PUBLISHED`,
   bearer token and it is invalid, the API returns `401` even on these
   routes. The client should refresh and retry.
 
+### Viewer context
+
+Every `EventResponse` includes a `viewer` object:
+
+```json
+{
+  "viewer": {
+    "isOwner": false,
+    "isAdmin": false,
+    "canManage": false
+  }
+}
+```
+
+- `isOwner` — the authenticated caller is the event's host.
+- `isAdmin` — the authenticated caller has the `ADMIN` role.
+- `canManage` — shorthand for `isOwner || isAdmin`. When true, the
+  caller may call `PATCH`, `DELETE`, and `POST /publish` on this event.
+
+All three are `false` for anonymous callers. The values are computed
+from the access token, never from the request body — there is no way
+for a client to *claim* a relationship it does not have.
+
+### publishedAt
+
+`publishedAt` is null while an event is a `DRAFT`. It is set exactly
+once by `POST /events/:id/publish` and never changed afterwards, so
+it always reports when the event first went live. This is distinct
+from `createdAt` (when the draft was created) and `updatedAt` (when
+the row was last edited).
+
+Used by the "Newest" sort in Phase 23 and by any UI that shows
+"published N days ago".
+
 ## API endpoints
 
 | Method | Path | Auth | Notes |

@@ -35,6 +35,35 @@ export interface EventCategorySummary {
   slug: string;
 }
 
+/**
+ * What the authenticated caller can do with this event, embedded in
+ * every EventResponse.
+ *
+ * Why this lives on the response and not a separate endpoint:
+ *   The frontend needs to decide what buttons to render *while* it
+ *   renders the event. A separate "GET /events/:id/permissions"
+ *   call would force two round-trips and would race against the
+ *   event data (a role change between the two calls would leave the
+ *   UI inconsistent). One payload, one decision.
+ *
+ * Why three fields and not one:
+ *   `canManage` alone is enough for the common case ("show Edit?"),
+ *   but `isOwner` vs `isAdmin` drives genuinely different UI: an
+ *   owner sees "edit your event", an admin sees "you are viewing
+ *   this as an admin". Both distinctions are cheap to compute and
+ *   the frontend cannot recover them from `canManage` alone.
+ *
+ * Not included here, but planned for later phases:
+ *   - `saved` (Phase 50), `interested` (Phase 51) - need their own
+ *     tables.
+ *   - `attended` (Phase 42+) - needs tickets.
+ */
+export interface EventViewerContext {
+  isOwner: boolean;
+  isAdmin: boolean;
+  canManage: boolean;
+}
+
 export interface EventResponse {
   id: string;
   code: string;
@@ -55,8 +84,16 @@ export interface EventResponse {
   rules: string | null;
   host: EventHostSummary;
   category: EventCategorySummary;
+
+  // Null until the event is published. See the schema comment.
+  publishedAt: Date | null;
+
   createdAt: Date;
   updatedAt: Date;
+
+  // Relationship between the caller and this event. All false when
+  // the caller is anonymous.
+  viewer: EventViewerContext;
 }
 
 type EventWithRelations = Prisma.EventGetPayload<{
@@ -180,7 +217,7 @@ export class EventsService {
     });
 
     this.logger.log(`Event ${eventId} updated by user ${user.id}.`);
-    return this.toResponse(updated);
+    return this.toResponse(updated, this.viewerForOwnerOrAdmin(updated, user));
   }
 
   // -------------------------------------------------------------------------
@@ -237,7 +274,10 @@ export class EventsService {
 
     if (existing.status === EventStatus.PUBLISHED) {
       // Idempotent: already in the desired state.
-      return this.toResponse(existing);
+      return this.toResponse(
+        existing,
+        this.viewerForOwnerOrAdmin(existing, user),
+      );
     }
 
     if (existing.status === EventStatus.CANCELLED) {
@@ -252,12 +292,18 @@ export class EventsService {
 
     const updated = await this.prisma.event.update({
       where: { id: eventId },
-      data: { status: EventStatus.PUBLISHED },
+      // Note: `publishedAt` is set here and ONLY here. An idempotent
+      // call on an already-PUBLISHED event returns early above, so this
+      // line executes exactly once per event lifetime.
+      data: {
+        status: EventStatus.PUBLISHED,
+        publishedAt: new Date(),
+      },
       include: EVENT_INCLUDE,
     });
 
     this.logger.log(`Event ${eventId} published by user ${user.id}.`);
-    return this.toResponse(updated);
+    return this.toResponse(updated, this.viewerForOwnerOrAdmin(updated, user));
   }
 
   // -------------------------------------------------------------------------
@@ -322,7 +368,30 @@ export class EventsService {
       throw new NotFoundException('Event not found.');
     }
 
-    return this.toResponse(event);
+    return this.toResponse(event, this.viewerContextFor(event, viewer));
+  }
+
+  /**
+   * Build the viewer context for a read request.
+   *
+   * Unlike viewerForOwnerOrAdmin(), the caller may be anonymous here
+   * and there is no prior guarantee of access. All three fields are
+   * derived from the same rules used by canViewEvent() - which the
+   * caller already passed, so at least one of the following holds:
+   *   - the event is publicly visible (viewer gets no special rights),
+   *   - the viewer is the owner, or
+   *   - the viewer is an admin.
+   */
+  private viewerContextFor(
+    event: { hostId: string },
+    viewer: AuthenticatedUser | undefined,
+  ): EventViewerContext {
+    if (!viewer) {
+      return { isOwner: false, isAdmin: false, canManage: false };
+    }
+    const isOwner = event.hostId === viewer.id;
+    const isAdmin = viewer.role === UserRole.ADMIN;
+    return { isOwner, isAdmin, canManage: isOwner || isAdmin };
   }
 
   // -------------------------------------------------------------------------
@@ -382,6 +451,26 @@ export class EventsService {
     return event;
   }
 
+  /**
+   * Build the viewer context for an event the caller is managing.
+   *
+   * For a management flow, the caller has already passed
+   * loadOwnedEvent(), which means they are either the owner or an
+   * admin. So `canManage` is always true here; the question is
+   * which branch got them in. Both can be true simultaneously (an
+   * admin editing their own event).
+   */
+  private viewerForOwnerOrAdmin(
+    event: { hostId: string },
+    user: AuthenticatedUser,
+  ): EventViewerContext {
+    return {
+      isOwner: event.hostId === user.id,
+      isAdmin: user.role === UserRole.ADMIN,
+      canManage: true,
+    };
+  }
+
   // -------------------------------------------------------------------------
   // Shared helpers
   // -------------------------------------------------------------------------
@@ -415,10 +504,18 @@ export class EventsService {
           data: { ...data, code },
           include: EVENT_INCLUDE,
         });
+
         this.logger.log(
           `Event created: ${created.id} (code ${created.code}) by host ${created.host.id}.`,
         );
-        return this.toResponse(created);
+
+        // The creator is by definition the owner of the event they
+        // just created. No admin-bypass case applies here.
+        return this.toResponse(created, {
+          isOwner: true,
+          isAdmin: false,
+          canManage: true,
+        });
       } catch (error) {
         if (this.isCodeCollision(error)) {
           this.logger.warn(
@@ -458,7 +555,10 @@ export class EventsService {
     return result;
   }
 
-  private toResponse(event: EventWithRelations): EventResponse {
+  private toResponse(
+    event: EventWithRelations,
+    viewer: EventViewerContext,
+  ): EventResponse {
     return {
       id: event.id,
       code: event.code,
@@ -479,8 +579,10 @@ export class EventsService {
       rules: event.rules,
       host: event.host,
       category: event.category,
+      publishedAt: event.publishedAt,
       createdAt: event.createdAt,
       updatedAt: event.updatedAt,
+      viewer,
     };
   }
 }
