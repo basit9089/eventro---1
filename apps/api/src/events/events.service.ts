@@ -163,6 +163,26 @@ export interface EventListResponse {
   nextCursor: string | null;
 }
 
+/**
+ * The resolved set of filters applied to a discovery query.
+ *
+ * Why a single object instead of one parameter per filter:
+ *   The list paths already take (limit, cursor) plus every filter.
+ *   Adding two more positional parameters would make the call sites
+ *   hard to read and easy to get wrong. A single object is also
+ *   what the two internal paths (`listWithoutSearch`,
+ *   `listWithSearch`) will grow into as more filters are added.
+ *
+ * All fields are optional. Absent means "no constraint".
+ */
+interface DiscoveryFilters {
+  categoryId?: string;
+  tag?: string;
+  // Bounds on the event's startAt (inclusive). See the DTO.
+  from?: Date;
+  to?: Date;
+}
+
 type EventWithRelations = Prisma.EventGetPayload<{
   include: {
     host: { select: { id: true; role: true } };
@@ -188,22 +208,35 @@ export class EventsService {
   /**
    * Paginated public discovery list.
    *
-   * Filters compose as AND:
-   *   - q         full-text search on title + description
-   *   - category  exact slug match against event_categories
-   *   - tag       membership in the events.tags array
-   *
-   * Category resolution happens here (one extra query) so a bad slug
-   * produces a clean 400 instead of a silent empty result. Tags are
-   * freeform; a tag that matches nothing returns an empty list.
+   * Resolves all filter values once (category slug -> id, ISO date
+   * strings -> Date objects, cross-field validation), then delegates
+   * to the appropriate query path.
    */
   async list(query: ListEventsQueryDto): Promise<EventListResponse> {
     const limit = Math.min(query.limit ?? DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
     const cursor = query.cursor ? this.decodeCursor(query.cursor) : null;
     const q = query.q?.trim();
+    const filters = await this.resolveFilters(query);
 
-    // Resolve category slug -> id.
-    let categoryId: string | undefined;
+    if (q && q.length > 0) {
+      return this.listWithSearch(q, limit, cursor, filters);
+    }
+    return this.listWithoutSearch(limit, cursor, filters);
+  }
+
+  /**
+   * Turn raw query-string values into a validated DiscoveryFilters.
+   *
+   * Extracted so both list paths (with and without search) receive
+   * identical, already-validated inputs, and so future filters
+   * (price, distance) have one place to plug in their own resolution
+   * and validation logic.
+   */
+  private async resolveFilters(
+    query: ListEventsQueryDto,
+  ): Promise<DiscoveryFilters> {
+    const filters: DiscoveryFilters = {};
+
     if (query.category) {
       const category = await this.prisma.eventCategory.findUnique({
         where: { slug: query.category.toLowerCase() },
@@ -212,16 +245,41 @@ export class EventsService {
       if (!category) {
         throw new BadRequestException(`Unknown category: ${query.category}`);
       }
-      categoryId = category.id;
+      filters.categoryId = category.id;
     }
 
-    // Normalize tag: stored tags are lowercase (Phase 13).
-    const tag = query.tag?.toLowerCase();
-
-    if (q && q.length > 0) {
-      return this.listWithSearch(q, limit, cursor, categoryId, tag);
+    // Tags are stored lowercase (Phase 13's normalizeTags), so
+    // comparisons are lowercase too.
+    if (query.tag) {
+      filters.tag = query.tag.toLowerCase();
     }
-    return this.listWithoutSearch(limit, cursor, categoryId, tag);
+
+    // Dates: the DTO has already checked @IsISO8601, but ISO 8601
+    // strings can still fail `new Date(...)` in edge cases (e.g.
+    // "2026-02-30" parses to March 2 by rollover). Guard with an
+    // explicit NaN check.
+    if (query.from) {
+      const d = new Date(query.from);
+      if (Number.isNaN(d.getTime())) {
+        throw new BadRequestException('from must be a valid date.');
+      }
+      filters.from = d;
+    }
+    if (query.to) {
+      const d = new Date(query.to);
+      if (Number.isNaN(d.getTime())) {
+        throw new BadRequestException('to must be a valid date.');
+      }
+      filters.to = d;
+    }
+
+    // Cross-field: from <= to. Checked here because this is the
+    // first place both values exist as Dates.
+    if (filters.from && filters.to && filters.from > filters.to) {
+      throw new BadRequestException('from must not be after to.');
+    }
+
+    return filters;
   }
 
   /**
@@ -232,19 +290,26 @@ export class EventsService {
   private async listWithoutSearch(
     limit: number,
     cursor: { startAt: Date; id: string } | null,
-    categoryId: string | undefined,
-    tag: string | undefined,
+    filters: DiscoveryFilters,
   ): Promise<EventListResponse> {
     const where: Prisma.EventWhereInput = {
       ...DISCOVERY_VISIBILITY_FILTER,
       endAt: { gt: new Date() },
     };
 
-    if (categoryId) where.categoryId = categoryId;
-    // Prisma's `has` maps to Postgres's `@>` operator, which the GIN
-    // index on `tags` accelerates.
-    if (tag) where.tags = { has: tag };
+    if (filters.categoryId) where.categoryId = filters.categoryId;
+    // Prisma's `has` maps to Postgres's `@>` operator (GIN-accelerated).
+    if (filters.tag) where.tags = { has: filters.tag };
+    // Date range on startAt. Both bounds are inclusive.
+    if (filters.from || filters.to) {
+      const startAtFilter: Prisma.DateTimeFilter = {};
+      if (filters.from) startAtFilter.gte = filters.from;
+      if (filters.to) startAtFilter.lte = filters.to;
+      where.startAt = startAtFilter;
+    }
 
+    // Cursor: appended as an OR clause. It composes with the date
+    // range above by ANDing (Prisma joins top-level keys with AND).
     if (cursor) {
       where.OR = [
         { startAt: { gt: cursor.startAt } },
@@ -271,38 +336,47 @@ export class EventsService {
 
   /**
    * Discovery list restricted by a full-text search term, optionally
-   * combined with category and tag filters.
+   * combined with category, tag, and date-range filters.
    *
    * The raw query selects ids only; Prisma hydrates the rows. See
    * Phase 18 for the full reasoning on this split.
    *
-   * Category and tag are applied inside the raw SQL because both are
-   * cheap equality/containment predicates that the query planner can
-   * combine with the GIN search index efficiently. Pushing them into
-   * the Prisma `id IN (...)` hydration step would be equivalent but
-   * slower for large match sets.
+   * Category, tag, and the date bounds are applied inside the raw SQL
+   * because all are cheap equality/containment/range predicates that
+   * the query planner can combine with the GIN search index
+   * efficiently. Pushing them into the Prisma `id IN (...)` hydration
+   * step would be equivalent but slower for large match sets.
    */
   private async listWithSearch(
     q: string,
     limit: number,
     cursor: { startAt: Date; id: string } | null,
-    categoryId: string | undefined,
-    tag: string | undefined,
+    filters: DiscoveryFilters,
   ): Promise<EventListResponse> {
     const cursorFragment = cursor
       ? Prisma.sql`AND ("startAt" > ${cursor.startAt} OR ("startAt" = ${cursor.startAt} AND "id" > ${cursor.id}))`
       : Prisma.empty;
 
-    const categoryFragment = categoryId
-      ? Prisma.sql`AND "categoryId" = ${categoryId}`
+    const categoryFragment = filters.categoryId
+      ? Prisma.sql`AND "categoryId" = ${filters.categoryId}`
       : Prisma.empty;
 
     // `tags @> ARRAY[${tag}]::text[]` is the Postgres array containment
     // operator. `@>` means "left side contains right side as a
     // sub-array"; with a single-element right side it is equivalent to
     // "array contains this element". Uses the GIN index on `tags`.
-    const tagFragment = tag
-      ? Prisma.sql`AND "tags" @> ARRAY[${tag}]::text[]`
+    const tagFragment = filters.tag
+      ? Prisma.sql`AND "tags" @> ARRAY[${filters.tag}]::text[]`
+      : Prisma.empty;
+
+    // Date range. Both bounds inclusive; either may be absent.
+    // `Prisma.sql` parameterizes the Date values the same way it
+    // parameterizes strings, so there is no injection surface here.
+    const fromFragment = filters.from
+      ? Prisma.sql`AND "startAt" >= ${filters.from}`
+      : Prisma.empty;
+    const toFragment = filters.to
+      ? Prisma.sql`AND "startAt" <= ${filters.to}`
       : Prisma.empty;
 
     const idRows = await this.prisma.$queryRaw<{ id: string; startAt: Date }[]>`
@@ -313,6 +387,8 @@ export class EventsService {
         AND "endAt" > now()
         ${categoryFragment}
         ${tagFragment}
+        ${fromFragment}
+        ${toFragment}
         ${cursorFragment}
       ORDER BY "startAt" ASC, "id" ASC
       LIMIT ${limit + 1}

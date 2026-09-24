@@ -374,33 +374,67 @@ changes, discard the cursor.
 An empty or whitespace-only `q` is treated as "no search" — the
 request returns the normal discovery list.
 
-### Category and tag filters
+### Filters
 
-`GET /events` accepts three additional filter parameters. All combine
+`GET /events` accepts the following filter parameters. All combine
 as AND — an event must match every filter supplied.
 
 | Parameter | Example | Behaviour |
 | --- | --- | --- |
-| `category` | `?category=parties` | Exact slug match against `event_categories`. Case-insensitive. **Unknown slugs return `400`.** |
+| `q` | `?q=jazz` | Full-text search on title + description (Phase 18). |
+| `category` | `?category=parties` | Exact slug match. Case-insensitive. **Unknown slugs return `400`.** |
 | `tag` | `?tag=afrobeats` | Membership in `events.tags`. Case-insensitive (tags are stored lowercase). **Unknown tags return an empty list.** |
-| `q` | `?q=jazz` | Full-text search (Phase 18). |
+| `from` | `?from=2026-10-01` | Events whose **start time** is on or after this instant (inclusive). |
+| `to` | `?to=2026-11-01` | Events whose **start time** is on or before this instant (inclusive). |
 
 Examples:
 
 ```bash
-# Just parties.
-curl 'http://localhost:3001/events?category=parties'
+# Events starting on or after October 1st 2026 (UTC).
+curl 'http://localhost:3001/events?from=2026-10-01'
 
-# Afrobeats-tagged events.
-curl 'http://localhost:3001/events?tag=afrobeats'
+# Events starting in the whole of October 2026 (UTC).
+# Note the exclusive-looking "to" - see below.
+curl 'http://localhost:3001/events?from=2026-10-01&to=2026-11-01'
 
-# Concerts tagged live, matching "jazz".
-curl 'http://localhost:3001/events?category=concerts&tag=live&q=jazz'
+# Concerts tagged live, matching "jazz", starting in October.
+curl 'http://localhost:3001/events?category=concerts&tag=live&q=jazz&from=2026-10-01&to=2026-11-01'
 ```
 
+**Date semantics**
+
+- `from` and `to` filter on **`startAt`**, not `endAt`. "Events in October"
+  means events that *start* in October, not events that overlap it.
+- Both bounds are **inclusive**: an event starting exactly at `to`
+  is included.
+- Times are interpreted in **UTC**. A bare date like `2026-10-01`
+  means `2026-10-01T00:00:00.000Z`.
+- A bare date as `to` means **midnight UTC**, so
+  `?to=2026-10-31` **excludes** events starting at 10:00 on Oct 31st.
+  To include all of October 31st, send `?to=2026-11-01`.
+- To filter by the user's local timezone, the client converts first:
+  Lagos (UTC+1) "start of October 1st" is `2026-09-30T23:00:00Z`.
+
 Filters compose with cursor pagination. When any filter changes,
-discard the cursor — the cursor is a position within one specific
-result set.
+discard the cursor.
+
+### Deferred: free/paid and price range filters
+
+§12 also lists **free/paid** and **price range** as discovery
+filters. These are **not implemented yet** because `Event` has no
+price information — prices live on `TicketType`, which arrives in
+Phase 33.
+
+A price filter added now would have to guess at data that does not
+exist: "free" would either be trivially true for every event (no
+tickets yet) or trivially false for every event (nothing is
+explicitly free). Both are wrong.
+
+These filters will land in a dedicated phase — **Phase 33b, "Price
+filters on discovery"** — immediately after the ticket-type model
+exists. The DTO, the service paths, and the raw SQL are already
+structured to accept them as additional fragments; no refactor will
+be needed at that point.
 
 ### Taxonomies
 
@@ -464,7 +498,7 @@ Used by the "Newest" sort in Phase 23 and by any UI that shows
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | GET | `/health` | none | Uptime / smoke check. Marked `@Public()`. |
-| GET | `/events` | none | Public discovery list. Query: `limit`, `cursor`, `q`, `category` (slug), `tag`. Returns `{ items, nextCursor }`. |
+| GET | `/events` | none | Public discovery list. Query: `limit`, `cursor`, `q`, `category`, `tag`, `from`, `to`. Returns `{ items, nextCursor }`. |
 | GET | `/categories` | none | List of event categories, in sort order. |
 | GET | `/tags` | none | Top 100 tags used by live public events, with counts. |
 | POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |
