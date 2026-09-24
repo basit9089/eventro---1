@@ -223,12 +223,37 @@ and reports success. The database is left exactly as it found it.
 
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
-| GET | `/health` | none | Uptime / smoke check |
+| GET | `/health` | none | Uptime / smoke check. Marked `@Public()`. |
 | POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |
 | POST | `/auth/login` | none | Body: `{ email, password }`. Returns `{ user, accessToken, refreshToken }`. |
-| POST | `/auth/refresh` | none (refresh token is the credential) | Body: `{ refreshToken }`. Returns a fresh `{ user, accessToken, refreshToken }`. Old refresh token is revoked. |
-| POST | `/auth/logout` | none (refresh token is the credential) | Body: `{ refreshToken }`. Returns `204`. Idempotent. |
-| GET | `/auth/me` | Bearer | Requires `Authorization: Bearer <accessToken>`. Returns the current user. |
+| POST | `/auth/refresh` | none | Body: `{ refreshToken }`. Returns a fresh `{ user, accessToken, refreshToken }`. |
+| POST | `/auth/logout` | none | Body: `{ refreshToken }`. Returns `204`. |
+| GET | `/auth/me` | Bearer | Returns the current user. |
+| GET | `/admin/users` | Bearer + ADMIN role | Returns the most recent 100 users. |
+
+## Authentication model
+
+**Default-deny.** `JwtAuthGuard` and `RolesGuard` are registered
+globally in `AppModule`. Every route in the application requires a
+valid access token unless it is explicitly marked `@Public()`.
+
+Adding a new endpoint therefore requires a conscious decision:
+
+- **No decorators:** the route requires authentication.
+- **`@Public()`:** the route is reachable without a token. Every use
+  should be justified in a comment.
+- **`@Roles(ADMIN)`:** the route requires authentication *and* the
+  user's role must be in the list.
+
+A `@Public()` route that also has `@Roles()` will deny — `RolesGuard`
+sees no user and returns 403. That combination is a bug in the
+controller; it is caught at request time rather than silently
+permitted.
+
+Role changes take effect for a client when their access token is
+refreshed (at most 15 minutes after the change). This is the standard
+trade-off of stateless JWTs and is why access-token lifetimes are
+short.
 
 ## Branch model
 

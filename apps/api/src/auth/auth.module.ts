@@ -42,6 +42,9 @@ const WEAK_JWT_SECRETS = new Set(['jwt secret', 'secret', 'changeme', '']);
   providers: [AuthService, PasswordService, JwtAuthGuard],
   // Exported so future feature modules (profile, admin user management)
   // can reuse password hashing without re-implementing bcrypt calls.
-  exports: [AuthService, PasswordService, JwtAuthGuard],
+  // JwtModule is re-exported so the globally-registered JwtAuthGuard
+  // (an AppModule-level APP_GUARD) can inject JwtService — it resolves
+  // dependencies in the root context, which only sees module exports.
+  exports: [AuthService, PasswordService, JwtAuthGuard, JwtModule],
 })
 export class AuthModule {}

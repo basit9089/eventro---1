@@ -4,18 +4,13 @@ import {
   type CanActivate,
   type ExecutionContext,
 } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import type { Request } from 'express';
 
+import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 import type { AuthenticatedUser, JwtPayload } from '../types';
 
-/**
- * Express's Request, extended with the `user` property our guard
- * sets. Using a local interface (rather than globally augmenting the
- * Express namespace) keeps the addition visible only where it is
- * explicitly imported - a future reader can see exactly which files
- * expect `request.user` to exist.
- */
 export interface RequestWithUser extends Request {
   user?: AuthenticatedUser;
 }
@@ -24,37 +19,45 @@ export interface RequestWithUser extends Request {
  * Verifies a `Authorization: Bearer <token>` header and, if valid,
  * attaches the user to the request.
  *
- * Every failure mode throws the same 401 with the same message:
- *   - missing header
- *   - wrong scheme (Basic, etc.)
- *   - malformed token
- *   - bad signature
- *   - expired
+ * Registered GLOBALLY in AppModule, so every route in the app runs
+ * through this guard unless explicitly marked @Public(). This is a
+ * default-deny model: forgetting to add protection is impossible;
+ * you must actively opt out.
  *
- * An attacker should not be able to distinguish "no token" from
- * "expired token" from "forged token". Each is the same to them:
- * "you are not authenticated".
+ * Every failure mode throws the same 401 with the same message:
+ * missing header, wrong scheme, malformed token, bad signature,
+ * expired token. An attacker cannot distinguish them.
  */
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
-  constructor(private readonly jwtService: JwtService) {}
+  constructor(
+    private readonly jwtService: JwtService,
+    private readonly reflector: Reflector,
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
+    // Check @Public() first. getAllAndOverride checks the handler
+    // before the class, so a method-level @Public() wins over a
+    // controller-level requirement.
+    //
+    // This check is why the guard is safe to register globally:
+    // every existing public endpoint can opt out with one decorator.
+    const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (isPublic) return true;
+
     const request = context.switchToHttp().getRequest<RequestWithUser>();
     const token = this.extractBearerToken(request);
 
     if (!token) {
-      // Same generic message as every other failure below.
       throw new UnauthorizedException('Missing or invalid token.');
     }
 
     try {
-      // verifyAsync checks: signature, algorithm, `exp`, `nbf`.
-      // It throws on any failure and we translate to a 401 below.
       const payload = await this.jwtService.verifyAsync<JwtPayload>(token);
 
-      // Map the token payload to our stable request shape. `sub` is
-      // the JWT-standard name for the user id.
       request.user = {
         id: payload.sub,
         email: payload.email,
@@ -63,18 +66,12 @@ export class JwtAuthGuard implements CanActivate {
 
       return true;
     } catch {
-      // Swallow the specific cause (expired, bad signature, ...)
-      // and return the same 401 as every other failure mode.
+      // Swallow the specific cause (expired, bad signature, ...).
+      // The client sees the same message for every failure.
       throw new UnauthorizedException('Missing or invalid token.');
     }
   }
 
-  /**
-   * Extract the token from `Authorization: Bearer <token>`.
-   * Returns undefined if the header is missing, uses a different
-   * scheme, or has no token. RFC 7235 says the scheme name is
-   * case-insensitive, so we lowercase before comparing.
-   */
   private extractBearerToken(request: Request): string | undefined {
     const header = request.headers.authorization;
     if (!header) return undefined;
