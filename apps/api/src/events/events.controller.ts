@@ -8,15 +8,22 @@ import {
   Param,
   Patch,
   Post,
+  Query,
 } from '@nestjs/common';
 
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { HostOnly } from '../auth/decorators/host-only.decorator';
 import { OptionalAuth } from '../auth/decorators/optional-auth.decorator';
+import { Public } from '../auth/decorators/public.decorator';
 import type { AuthenticatedUser } from '../auth/types';
 import { CreateEventDto } from './dto/create-event.dto';
+import { ListEventsQueryDto } from './dto/list-events-query.dto';
 import { UpdateEventDto } from './dto/update-event.dto';
-import { EventsService, type EventResponse } from './events.service';
+import {
+  EventsService,
+  type EventListResponse,
+  type EventResponse,
+} from './events.service';
 
 /**
  * Event endpoints.
@@ -30,6 +37,24 @@ import { EventsService, type EventResponse } from './events.service';
 @Controller('events')
 export class EventsController {
   constructor(private readonly eventsService: EventsService) {}
+
+  // GET /events
+  //
+  // Public discovery list. Deliberately @Public() rather than
+  // @OptionalAuth(): the response is identical for every caller
+  // (published public events), so there is no viewer context to
+  // compute and no reason to inspect a token. When personalization
+  // arrives (Phase 21 or later), this decorator will change to
+  // @OptionalAuth() in one line.
+  //
+  // Pagination is cursor-based. The client passes `limit` (max 50)
+  // and optionally a `nextCursor` from a previous call.
+  @Public()
+  @Get()
+  @HttpCode(HttpStatus.OK)
+  list(@Query() query: ListEventsQueryDto): Promise<EventListResponse> {
+    return this.eventsService.list(query);
+  }
 
   // ---- Read -----------------------------------------------------------
 

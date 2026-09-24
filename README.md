@@ -306,6 +306,44 @@ and two lifecycle states gate them (`DRAFT`, `PUBLISHED`,
   bearer token and it is invalid, the API returns `401` even on these
   routes. The client should refresh and retry.
 
+### Listing and pagination
+
+`GET /events` returns published public events whose **end time** is
+still in the future, ordered by start time ascending. This is
+cursor-based, not offset-based:
+
+```bash
+# First page.
+curl 'http://localhost:3001/events?limit=20'
+
+# Next page.
+curl 'http://localhost:3001/events?limit=20&cursor=<nextCursor from previous response>'
+```
+
+Response shape:
+
+```json
+{
+  "items": [ /* EventSummary objects */ ],
+  "nextCursor": "eyJ..."   // null when no more results
+}
+```
+
+Why cursor and not offset: offset pagination (`?page=2`) shifts rows
+whenever a new event is published mid-scroll, causing users to see
+duplicates or miss events. Cursor pagination is stable under
+insertion and uses the `(status, visibility, startAt)` index from
+Phase 11 efficiently.
+
+The cursor is **opaque**. Its format is a server-side detail; clients
+must pass it back verbatim and discard it whenever they change any
+other query parameter.
+
+`EventSummary` (used in lists) is smaller than `EventResponse` (used
+for a single event). It omits `description`, `rules`, `minimumAge`,
+timestamps, and viewer context — none of which a card needs, and all
+of which would make a single list response many times larger.
+
 ### Viewer context
 
 Every `EventResponse` includes a `viewer` object:
@@ -345,6 +383,7 @@ Used by the "Newest" sort in Phase 23 and by any UI that shows
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | GET | `/health` | none | Uptime / smoke check. Marked `@Public()`. |
+| GET | `/events` | none | Public discovery list. Query: `limit` (1–50, default 20), `cursor` (from a previous `nextCursor`). Returns `{ items, nextCursor }`. |
 | POST | `/auth/register` | none | Body: `{ email, password }`. Returns `{ id, email, role, createdAt }`. Role is always `USER`. |
 | POST | `/auth/login` | none | Body: `{ email, password }`. Returns `{ user, accessToken, refreshToken }`. |
 | POST | `/auth/refresh` | none | Body: `{ refreshToken }`. Returns a fresh `{ user, accessToken, refreshToken }`. |

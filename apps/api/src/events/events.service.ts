@@ -17,12 +17,26 @@ import {
 
 import type { AuthenticatedUser } from '../auth/types';
 import { PrismaService } from '../prisma/prisma.service';
-import { canViewEvent } from './event-visibility.policy';
+import {
+  canViewEvent,
+  DISCOVERY_VISIBILITY_FILTER,
+} from './event-visibility.policy';
 import type { CreateEventDto } from './dto/create-event.dto';
+import {
+  ListEventsQueryDto,
+  MAX_LIST_LIMIT,
+} from './dto/list-events-query.dto';
 import type { UpdateEventDto } from './dto/update-event.dto';
 import { generateEventCode } from './event-code.generator';
 
 const MAX_CODE_ATTEMPTS = 5;
+
+/**
+ * Default page size for GET /events when the client does not send a
+ * `limit`. 20 is the standard "first screenful" size for a card grid
+ * on a modern device.
+ */
+const DEFAULT_LIST_LIMIT = 20;
 
 export interface EventHostSummary {
   id: string;
@@ -96,6 +110,59 @@ export interface EventResponse {
   viewer: EventViewerContext;
 }
 
+/**
+ * The slimmer shape used for list responses.
+ *
+ * Why a separate shape and not the full EventResponse:
+ *   - A list returns 20-50 events. Including the full description
+ *     (up to 20 000 chars), rules text, and every field would make
+ *     a single list response ~1 MB. The card UI (Phase 28) does not
+ *     need any of that.
+ *   - The two shapes encode different concerns. EventSummary is what
+ *     a card needs to render; EventResponse is what an event page
+ *     needs. Keeping them separate means a field can move between
+ *     them later without affecting the other.
+ *
+ * Fields deliberately absent, and why:
+ *   - description, rules, minimumAge - not shown on cards.
+ *   - visibility, status - a discovery list only contains PUBLISHED
+ *     PUBLIC events, so both fields would be identical in every row.
+ *   - viewer - the viewer's relationship to each event is not what a
+ *     discovery list is for; ownership badges belong on a "my events"
+ *     view (Phase 58), not public discovery.
+ *   - publishedAt, createdAt, updatedAt - internal timestamps.
+ */
+export interface EventSummary {
+  id: string;
+  code: string;
+  title: string;
+  coverImageUrl: string | null;
+  tags: string[];
+  startAt: Date;
+  endAt: Date;
+  timezone: string;
+  venueName: string | null;
+  category: EventCategorySummary;
+  host: EventHostSummary;
+}
+
+/**
+ * The list response envelope.
+ *
+ * `nextCursor` is null when there are no more results. A client
+ * discovers "is there more?" by checking `nextCursor !== null` - the
+ * alternative (`hasMore`) would be redundant.
+ *
+ * There is deliberately no `total` count. It would require an
+ * expensive COUNT(*) on every request, it is unstable under cursor
+ * pagination (new events arriving mid-scroll would change it), and
+ * no UI in the roadmap needs it.
+ */
+export interface EventListResponse {
+  items: EventSummary[];
+  nextCursor: string | null;
+}
+
 type EventWithRelations = Prisma.EventGetPayload<{
   include: {
     host: { select: { id: true; role: true } };
@@ -113,6 +180,144 @@ export class EventsService {
   private readonly logger = new Logger(EventsService.name);
 
   constructor(private readonly prisma: PrismaService) {}
+
+  // -------------------------------------------------------------------------
+  // List (Phase 17)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Paginated public discovery list.
+   *
+   * Returns published public events whose end time is still in the
+   * future, ordered by start time ascending. Uses keyset (cursor)
+   * pagination on the composite sort key `(startAt, id)`.
+   *
+   * "Still in the future" means `endAt > now`, not `startAt > now`.
+   * An event that started 15 minutes ago and runs for three hours is
+   * still attendable; hiding it the instant its start time passes
+   * would be surprising to a user browsing at 20:15 for something to
+   * do at 20:30. If the product ever wants a stricter definition,
+   * the change is one line.
+   */
+  async list(query: ListEventsQueryDto): Promise<EventListResponse> {
+    const limit = Math.min(query.limit ?? DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
+    const cursor = query.cursor ? this.decodeCursor(query.cursor) : null;
+
+    // Build the where clause by ANDing three things:
+    //   1. The discovery visibility rule (from Phase 15).
+    //   2. The "not yet ended" filter.
+    //   3. The cursor filter, if the client supplied one.
+    //
+    // Prisma ANDs top-level keys together, so the OR for the cursor
+    // is a sub-clause that runs inside the AND.
+    const where: Prisma.EventWhereInput = {
+      ...DISCOVERY_VISIBILITY_FILTER,
+      endAt: { gt: new Date() },
+      ...(cursor
+        ? {
+            OR: [
+              // Strictly after the cursor's start time.
+              { startAt: { gt: cursor.startAt } },
+              // Or the same start time but a greater id, which breaks
+              // the tie deterministically. Without this second branch,
+              // two events with identical startAt values could be
+              // skipped or repeated across page boundaries.
+              { startAt: cursor.startAt, id: { gt: cursor.id } },
+            ],
+          }
+        : {}),
+    };
+
+    // Fetch one extra row to learn whether more remain without a
+    // second COUNT query. This is the standard "limit + 1" pattern.
+    const rows = await this.prisma.event.findMany({
+      where,
+      orderBy: [{ startAt: 'asc' }, { id: 'asc' }],
+      take: limit + 1,
+      include: EVENT_INCLUDE,
+    });
+
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = page[page.length - 1];
+
+    return {
+      items: page.map((row) => this.toSummary(row)),
+      nextCursor: hasMore && lastRow ? this.encodeCursor(lastRow) : null,
+    };
+  }
+
+  /**
+   * Encode a cursor from the last row of a page.
+   *
+   * Format: base64url( "<startAt ISO string>|<id>" ). base64url is
+   * URL-safe (no `+`, `/`, or `=` padding), so the token can be
+   * passed as a query parameter without escaping.
+   *
+   * The format is not a public contract. If a future phase changes
+   * the sort key (say, to `(distance, id)` for nearby events), the
+   * encoding changes and old cursors become invalid - which is fine,
+   * because a client should discard its cursor whenever the query
+   * parameters change.
+   */
+  private encodeCursor(event: { startAt: Date; id: string }): string {
+    return Buffer.from(
+      `${event.startAt.toISOString()}|${event.id}`,
+      'utf8',
+    ).toString('base64url');
+  }
+
+  /**
+   * Decode a cursor from a client request.
+   *
+   * Throws BadRequestException on any malformed input. The message
+   * is intentionally generic ("Invalid cursor.") - the client cannot
+   * fix a specific field of a value it should treat as opaque.
+   */
+  private decodeCursor(cursor: string): { startAt: Date; id: string } {
+    // Buffer.from with 'base64url' is lenient with malformed input -
+    // it decodes to garbage rather than throwing. So the validation
+    // below is where we catch bad cursors, not the decode step.
+    const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
+
+    const pipeIndex = decoded.indexOf('|');
+    if (pipeIndex === -1) {
+      throw new BadRequestException('Invalid cursor.');
+    }
+
+    const isoPart = decoded.slice(0, pipeIndex);
+    const idPart = decoded.slice(pipeIndex + 1);
+
+    const startAt = new Date(isoPart);
+    if (Number.isNaN(startAt.getTime()) || idPart.length === 0) {
+      throw new BadRequestException('Invalid cursor.');
+    }
+
+    return { startAt, id: idPart };
+  }
+
+  /**
+   * Map a Prisma row to the list-shape summary.
+   *
+   * Explicit field mapping, same discipline as toResponse(): adding
+   * a column to `Event` does not leak through a list endpoint until
+   * this method is deliberately updated.
+   */
+  private toSummary(event: EventWithRelations): EventSummary {
+    return {
+      id: event.id,
+      code: event.code,
+      title: event.title,
+      coverImageUrl: event.coverImageUrl,
+      tags: event.tags,
+      startAt: event.startAt,
+      endAt: event.endAt,
+      timezone: event.timezone,
+      venueName: event.venueName,
+      category: event.category,
+      host: event.host,
+    };
+  }
 
   // -------------------------------------------------------------------------
   // Create (Phase 13, updated in Phase 14 to check endAt > startAt here)
