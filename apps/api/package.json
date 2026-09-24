@@ -17,6 +17,7 @@
     "prisma:ping": "dotenv -e ../../.env -- prisma db execute --stdin",
     "prisma:studio": "dotenv -e ../../.env -- prisma studio",
     "prisma:smoke": "dotenv -e ../../.env -- node scripts/prisma-smoke.mjs",
+    "prisma:postgis-smoke": "dotenv -e ../../.env -- node scripts/postgis-smoke.mjs",
     "prisma:seed": "dotenv -e ../../.env -- node prisma/seed.mjs"
   },
   "dependencies": {

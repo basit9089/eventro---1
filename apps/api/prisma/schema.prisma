@@ -223,6 +223,24 @@ model Event {
   latitude     Float?
   longitude    Float?
 
+  // PostGIS geography column. Populated by a database trigger
+  // (see the migration) whenever latitude or longitude changes on
+  // INSERT or UPDATE.
+  //
+  // `Unsupported` because Prisma has no native geography type.
+  // Prisma will not select this column in any findMany/findUnique,
+  // which is exactly what we want — the column is only meaningful
+  // inside raw spatial queries (Phase 22).
+  //
+  // SRID 4326 is the WGS84 standard for latitude/longitude
+  // coordinates, matching what `latitude` and `longitude` store.
+  //
+  // There is deliberately no `@@index` declaration here: Prisma
+  // cannot model indexes on Unsupported columns. The GiST index is
+  // created by hand in the migration and is invisible to Prisma's
+  // drift detection.
+  location     Unsupported("geography(Point, 4326)")?
+
   // ---- Access and policy ----------------------------------------------
 
   visibility   EventVisibility @default(PUBLIC)

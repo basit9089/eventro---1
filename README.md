@@ -236,6 +236,36 @@ cover image, category, tags, start/end times, timezone, venue and
 coordinates, visibility (public/private/unlisted), lifecycle status
 (draft/published/cancelled), minimum age, and rules.
 
+### Geospatial (PostGIS)
+
+Eventra uses the **PostGIS** extension on PostgreSQL for spatial
+queries. The `events` table has a `location geography(Point, 4326)`
+column, kept in sync with `latitude` / `longitude` by a database
+trigger.
+
+- **SRID 4326** is WGS84 — the standard for latitude/longitude
+  coordinates. PostGIS uses `(X, Y) = (longitude, latitude)` order.
+- **The trigger fires on every INSERT and UPDATE.** Application code
+  never writes `location` directly; it is always derived from
+  `latitude` / `longitude`.
+- **A GiST index** on `location` supports the `<->` operator
+  (nearest-neighbor, used by Phase 22's distance sort) and `&&`
+  (bounding-box, used by the radius filter).
+- **Prisma sees the column as `Unsupported`** and will never select
+  it. Spatial data is only available through `$queryRaw` in the
+  service layer.
+
+Verify the setup at any time:
+
+```bash
+pnpm --filter @eventra/api prisma:postgis-smoke
+```
+
+The script creates two events with known coordinates, verifies the
+trigger populated their locations, checks that `ST_Distance` returns
+the expected value, and confirms the trigger recomputes `location`
+after an update. The database is left exactly as it found it.
+
 ### Seed data
 
 Starter categories are seeded from `apps/api/prisma/seed.mjs`. Run:
