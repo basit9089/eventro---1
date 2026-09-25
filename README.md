@@ -149,6 +149,42 @@ runtime error on first render.
 | `/` | Page (Server) | Discovery list. Reads `q`, `category`, `tag` from the URL. |
 | `/api/events` | Route handler | Proxy to the backend `GET /events`. |
 
+### Event cards
+
+The card component (`components/events/event-card.tsx`) is the
+most-repeated visual element in the app. It renders one
+`EventSummary` and is presentational — no state, no fetching.
+
+What it handles:
+
+- **Cover image.** `CoverImage` locks a 16:9 aspect ratio, lazy-loads
+  with `loading="lazy"`, and falls back to the event's first letter
+  when the URL is missing or fails to load. The fallback background
+  is one of three intensities of the brand colour, deterministically
+  chosen from the title, so a grid of cards without images still
+  reads as a system rather than a wall of grey.
+- **Multi-day events.** A single-day event shows
+  `"Sat, 15 Nov · 19:00"`. A multi-day event shows
+  `"Fri, 15 Nov – Sun, 17 Nov"`. The date range is computed in the
+  event's own timezone, so an event crossing midnight in Lagos is
+  correctly labelled even for a viewer in another region.
+- **Tags.** The first two tags render as chips; a `+N` label appears
+  when there are more. This is a hint, not a filter — clicking a tag
+  is Phase 31.
+- **Distance.** When the event list was fetched with a nearby query,
+  `distanceMeters` renders as `"450 m away"` or `"1.2 km away"`.
+  Otherwise the slot is absent.
+
+Deliberately absent (with reasons):
+
+| Feature | Arrives in |
+| --- | --- |
+| Price / "Free" badge | Phase 33b — no price data in `EventSummary` until tickets exist. |
+| Host name | Phase 47 — no display name in the API response until Profiles exist. |
+| Status badge (DRAFT, CANCELLED) | Phase 58 — discovery only returns PUBLISHED. |
+| Save / Interested buttons | Phases 50/51 — endpoints do not exist. |
+| Clickable tags | Phase 31 — nested interactive elements inside a card link need a structural decision. |
+
 ## Environment variables
 
 Copy the template and fill in your own values:
