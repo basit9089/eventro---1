@@ -1,6 +1,6 @@
 import 'server-only';
 
-import type { EventListResponse } from './types';
+import type { EventListResponse, EventResponse } from './types';
 
 /**
  * Server-only API client.
@@ -85,4 +85,35 @@ export async function listEvents(params: ListEventsParams): Promise<EventListRes
   }
 
   return (await response.json()) as EventListResponse;
+}
+
+/**
+ * Fetch a single event by its 5-digit code.
+ *
+ * Returns `null` when the API responds with **404**, which the API
+ * uses for both "no such event" and "you are not allowed to see
+ * this event" (Phase 15's policy — the caller learns nothing either
+ * way). The page turns this into a Next.js `notFound()`.
+ *
+ * Throws `ApiError` for any other non-2xx status, and throws the
+ * native fetch error for network failures. The page distinguishes
+ * "not found" from "the API is unreachable" — they are meaningfully
+ * different states.
+ *
+ * `no-store` because viewer context is per-caller and will become
+ * session-aware in Phase 32; caching it would be a subtle security
+ * bug.
+ */
+export async function getEventByCode(code: string): Promise<EventResponse | null> {
+  const base = getApiBaseUrl();
+  const url = `${base}/events/by-code/${encodeURIComponent(code)}`;
+
+  const response = await fetch(url, { cache: 'no-store' });
+
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    throw new ApiError(`API returned ${response.status}`, response.status);
+  }
+
+  return (await response.json()) as EventResponse;
 }

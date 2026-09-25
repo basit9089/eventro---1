@@ -85,3 +85,34 @@ export function formatDistance(meters: number): string {
   if (meters < 1000) return `${Math.round(meters)} m`;
   return `${(meters / 1000).toFixed(1)} km`;
 }
+
+/**
+ * Format a single instant as a full date and time in the given
+ * timezone. Used where the date, the time, and the year all matter
+ * — currently the event detail page's "When" card.
+ *
+ * Example output: "Sat, 15 Nov 2026 · 19:00".
+ *
+ * Deterministic: fixed locale, explicit timezone. Safe to run on
+ * both server and client without producing different strings.
+ */
+export function formatEventDateTime(dateString: string, timezone: string): string {
+  const date = new Date(dateString);
+
+  const dayPart = new Intl.DateTimeFormat('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: timezone,
+  }).format(date);
+
+  const timePart = new Intl.DateTimeFormat('en-GB', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: timezone,
+  }).format(date);
+
+  return `${dayPart} · ${timePart}`;
+}

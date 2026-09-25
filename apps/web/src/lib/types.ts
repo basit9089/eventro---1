@@ -63,3 +63,67 @@ export interface EventListResponse {
   items: EventSummary[];
   nextCursor: string | null;
 }
+
+/**
+ * Who can see a published event. Mirrors the API's `EventVisibility`
+ * enum. See §11 and Phase 15 for the rules.
+ */
+export type EventVisibility = 'PUBLIC' | 'PRIVATE' | 'UNLISTED';
+
+/**
+ * Lifecycle state of an event. Mirrors the API's `EventStatus` enum.
+ * `COMPLETED` is deliberately absent — it is derived from `endAt`
+ * and `now()`, never stored. See Phase 11.
+ */
+export type EventStatus = 'DRAFT' | 'PUBLISHED' | 'CANCELLED';
+
+/**
+ * What the authenticated caller can do with this event. Populated by
+ * the API (Phase 16) from the access token. All `false` for anonymous
+ * callers.
+ */
+export interface EventViewerContext {
+  isOwner: boolean;
+  isAdmin: boolean;
+  canManage: boolean;
+}
+
+/**
+ * The shape returned by `GET /events/:id` and
+ * `GET /events/by-code/:code` (the detail endpoints).
+ *
+ * Larger than `EventSummary` (the list shape from Phase 17): it adds
+ * description, rules, minimumAge, visibility, status, timestamps, and
+ * viewer context.
+ */
+export interface EventResponse {
+  id: string;
+  code: string;
+  title: string;
+  description: string;
+  coverImageUrl: string | null;
+  tags: string[];
+  /** ISO 8601 UTC instant. */
+  startAt: string;
+  /** ISO 8601 UTC instant. */
+  endAt: string;
+  /** IANA timezone identifier, e.g. "Africa/Lagos". */
+  timezone: string;
+  venueName: string | null;
+  address: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  visibility: EventVisibility;
+  status: EventStatus;
+  minimumAge: number | null;
+  rules: string | null;
+  host: EventHostSummary;
+  category: EventCategorySummary;
+  /** ISO 8601 UTC instant, or null while the event is a draft. */
+  publishedAt: string | null;
+  /** ISO 8601 UTC instant. */
+  createdAt: string;
+  /** ISO 8601 UTC instant. */
+  updatedAt: string;
+  viewer: EventViewerContext;
+}

@@ -147,7 +147,9 @@ runtime error on first render.
 | Route | Kind | Purpose |
 | --- | --- | --- |
 | `/` | Page (Server) | Discovery list. Reads `q`, `category`, `tag` from the URL. |
+| `/events/[code]` | Page (Server) | Event detail. |
 | `/api/events` | Route handler | Proxy to the backend `GET /events`. |
+| `/ui` | Page | Development preview of UI primitives. |
 
 ### Event cards
 
@@ -184,6 +186,32 @@ Deliberately absent (with reasons):
 | Status badge (DRAFT, CANCELLED) | Phase 58 — discovery only returns PUBLISHED. |
 | Save / Interested buttons | Phases 50/51 — endpoints do not exist. |
 | Clickable tags | Phase 31 — nested interactive elements inside a card link need a structural decision. |
+
+### Event detail page
+
+`/events/[code]` renders a single event from `GET /events/by-code/:code`.
+It is a Server Component: the fetch happens server-to-server, the page
+renders on the server, and the browser receives HTML. No client
+JavaScript fetches the event.
+
+Three states:
+
+| State | Result |
+| --- | --- |
+| Event found and viewable | Full detail page. |
+| Event not found **or** not viewable | `404` via `notFound()`, rendering `app/not-found.tsx`. The API returns the same status for both — a private event's existence is not leaked (Phase 15). |
+| API unreachable | A friendly error card with a link back to discovery. Not a 500. |
+
+**Metadata.** `generateMetadata` runs before the page renders and sets
+the browser tab title, description, and Open Graph image from the
+event. `React.cache` memoizes the fetch so `generateMetadata` and the
+page share one API request.
+
+**Viewer context is not visible yet.** The API returns
+`event.viewer.canManage` (Phase 16), and the detail page has a slot
+for owner/admin actions. That slot renders nothing today because the
+frontend's fetch is anonymous — no session cookie is being sent.
+Phase 32 (Auth UI) forwards the session and the slot becomes live.
 
 ## Environment variables
 
