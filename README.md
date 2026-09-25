@@ -100,6 +100,29 @@ consistent.
 `http://localhost:3000/ui` renders every primitive. Not linked from
 anywhere. Toggle your OS theme and reload to check both schemes.
 
+### App shell
+
+Every page renders inside the same shell: a sticky header, the page
+content, and a footer.
+
+| File | Purpose |
+| --- | --- |
+| `components/layout/nav-links.tsx` | `NAV_LINKS`, `AUTH_LINKS`, and `HEADER_HEIGHT_CLASS`. One source of truth for "what the nav is". |
+| `components/layout/header.tsx` | Server Component. Sticky top bar: wordmark, primary nav, auth actions (desktop). |
+| `components/layout/mobile-nav.tsx` | Client Component. Hamburger + drawer holding nav and auth (mobile). |
+| `components/layout/footer.tsx` | Server Component. Static bottom bar. |
+
+On `md` and up, the header shows nav links and auth buttons inline.
+Below that breakpoint they collapse into a hamburger; the drawer it
+opens contains the same links plus the full-width auth buttons.
+
+Routes so far:
+
+| Route | Kind |
+| --- | --- |
+| `/` | Discovery list |
+| `/ui` | UI primitives preview (not linked) |
+
 ## Frontend API access
 
 The web app talks to the backend through **one path**: a Next.js
