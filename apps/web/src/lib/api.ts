@@ -1,6 +1,6 @@
 import 'server-only';
 
-import type { EventListResponse, EventResponse } from './types';
+import type { CategoryListResponse, EventListResponse, EventResponse } from './types';
 
 /**
  * Server-only API client.
@@ -116,4 +116,23 @@ export async function getEventByCode(code: string): Promise<EventResponse | null
   }
 
   return (await response.json()) as EventResponse;
+}
+
+/**
+ * Fetch the list of event categories.
+ *
+ * Public endpoint (Phase 19). The list is small (~6 rows) and
+ * changes rarely, but `no-store` is kept for consistency with the
+ * rest of the client — caching is a Phase 69 decision, not a
+ * per-endpoint one.
+ */
+export async function listCategories(): Promise<CategoryListResponse> {
+  const base = getApiBaseUrl();
+  const response = await fetch(`${base}/categories`, { cache: 'no-store' });
+
+  if (!response.ok) {
+    throw new ApiError(`API returned ${response.status}`, response.status);
+  }
+
+  return (await response.json()) as CategoryListResponse;
 }

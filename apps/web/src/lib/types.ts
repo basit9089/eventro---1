@@ -65,6 +65,15 @@ export interface EventListResponse {
 }
 
 /**
+ * Response shape from `GET /categories` (Phase 19).
+ * Categories are a closed, server-curated list; the client only
+ * renders what it is given.
+ */
+export interface CategoryListResponse {
+  items: EventCategorySummary[];
+}
+
+/**
  * Who can see a published event. Mirrors the API's `EventVisibility`
  * enum. See §11 and Phase 15 for the rules.
  */

@@ -265,6 +265,45 @@ for 'term'", and has its own empty state ("No events match").
 **Not yet present:** live suggestions, recent searches, filters on
 the search page (Phase 31), sort options in the search UI (Phase 31).
 
+### Filter bar
+
+`components/events/filter-bar.tsx` renders the discovery filters.
+It appears on both `/` and `/search` — the same component, driven by
+the same URL parameters.
+
+**The URL is the single source of truth.** Every control reads its
+current value from `useSearchParams` and writes changes back via
+`router.push`. There is no local state that could drift from the URL.
+
+**Cursor handling.** Any filter change deletes the `cursor`
+parameter before navigating. Phase 24's contract requires this: a
+cursor is valid for exactly one query, and the server rejects a
+mismatched one with a `400`. The client's job is simply not to send
+a stale one.
+
+**Present in this phase:**
+
+| Control | API parameter | Notes |
+| --- | --- | --- |
+| Sort tabs | `sort` | `date` (default) or `newest`. |
+| Category chips | `category` | One chip per seeded category, plus "All". |
+| Clear filters | — | Appears only when a filter is active. Preserves `q` on the search page. |
+
+**Absent, and where they land:**
+
+| Control | Arrives in | Why not now |
+| --- | --- | --- |
+| Tag chips | Phase 31b | Simple follow-on; kept separate to keep this phase small. |
+| Date range | Phase 31b | Needs two date inputs and cross-field validation. |
+| Sort by distance | Phase 31b | Requires `lat`/`lng`, which the location button in 31b supplies. |
+| "Use my location" | Phase 31b | Needs `navigator.geolocation` and its permission flow. |
+
+**Default sort.** When `sort` is absent from the URL, the API
+returns results in `date` order. The `date` tab is selected when
+`sort` is missing, so the display matches the behaviour without
+needing to write `sort=date` into the URL — a cleaner URL that
+still behaves as expected.
+
 ## Environment variables
 
 Copy the template and fill in your own values:

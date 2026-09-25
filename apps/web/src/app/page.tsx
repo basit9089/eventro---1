@@ -1,42 +1,56 @@
 import { EventsSection } from '@/components/events/events-section';
+import { FilterBar } from '@/components/events/filter-bar';
 import { Container } from '@/components/layout/container';
 import { Stack } from '@/components/layout/stack';
-import { listEvents } from '@/lib/api';
-import type { EventListResponse } from '@/lib/types';
+import { listCategories, listEvents } from '@/lib/api';
+import type { CategoryListResponse, EventListResponse } from '@/lib/types';
 
-/**
- * Home page: the public discovery list.
- *
- * Server Component. Reads the URL query string, fetches the first
- * page from the API server-to-server, and hands the data to the
- * Client EventsSection which renders it and handles pagination.
- *
- * `revalidate: 0` / `no-store` is set inside `listEvents` so a fresh
- * load always shows current data. Caching is a later decision.
- */
 export const dynamic = 'force-dynamic';
 
 interface HomePageProps {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }
 
+/**
+ * Home page: the public discovery list.
+ *
+ * Server Component. Fetches the category list (for the filter bar)
+ * and the first page of events in parallel. The Client FilterBar
+ * and Client EventsSection handle all interactivity.
+ *
+ * `sort` is read from the URL and passed to the API, matching what
+ * the FilterBar writes back.
+ */
 export default async function HomePage({ searchParams }: HomePageProps) {
   const params = await searchParams;
+
   const query = {
     q: firstString(params.q),
     category: firstString(params.category),
     tag: firstString(params.tag),
+    sort: normaliseSort(firstString(params.sort)),
   };
 
+  let categories: CategoryListResponse | null = null;
   let initial: EventListResponse | null = null;
   let errorMessage: string | null = null;
 
-  try {
-    initial = await listEvents({ limit: 12, ...query });
-  } catch {
-    // The API is unreachable or returned an error. Render a friendly
-    // message instead of the Next.js error boundary — a broken
-    // upstream should not look like a broken frontend.
+  const [categoriesResult, eventsResult] = await Promise.allSettled([
+    listCategories(),
+    listEvents({ limit: 12, ...query }),
+  ]);
+
+  if (categoriesResult.status === 'fulfilled') {
+    categories = categoriesResult.value;
+  } else {
+    // A failed category fetch should not blank the page. The
+    // FilterBar will render with an empty list (only "All").
+    categories = { items: [] };
+  }
+
+  if (eventsResult.status === 'fulfilled') {
+    initial = eventsResult.value;
+  } else {
     errorMessage = 'Could not load events right now. Please try again shortly.';
   }
 
@@ -49,6 +63,8 @@ export default async function HomePage({ searchParams }: HomePageProps) {
             Parties, seminars, concerts, meetups and more.
           </p>
         </header>
+
+        <FilterBar categories={categories?.items ?? []} />
 
         {errorMessage ? (
           <div role="alert" className="border-danger/40 bg-danger/5 rounded-lg border p-6">
@@ -66,12 +82,21 @@ export default async function HomePage({ searchParams }: HomePageProps) {
   );
 }
 
-/**
- * Next.js parses a repeated query parameter (`?q=a&q=b`) as an
- * array. The discovery API takes a single value per parameter, so
- * we take the first and ignore the rest.
- */
 function firstString(value: string | string[] | undefined): string | undefined {
   if (Array.isArray(value)) return value[0];
   return value;
+}
+
+/**
+ * Constrain the sort to what this phase's UI supports. A URL with
+ * `?sort=distance` (or any unknown value) is normalised to
+ * `undefined` so the page renders the default rather than
+ * propagating an unsupported filter to the API.
+ *
+ * `distance` will be allowed once Phase 31b adds the location
+ * button that can supply `lat`/`lng`.
+ */
+function normaliseSort(value: string | undefined): 'date' | 'newest' | undefined {
+  if (value === 'newest') return 'newest';
+  return undefined;
 }
