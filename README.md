@@ -100,6 +100,55 @@ consistent.
 `http://localhost:3000/ui` renders every primitive. Not linked from
 anywhere. Toggle your OS theme and reload to check both schemes.
 
+## Frontend API access
+
+The web app talks to the backend through **one path**: a Next.js
+route handler at `/api/events` that proxies to the backend.
+
+```
+Browser  ──▶  GET /api/events        (same origin, no CORS)
+Next.js  ──▶  GET {API_URL}/events   (server-to-server)
+NestJS   ──▶  response
+```
+
+Why proxy rather than calling the API directly from the browser:
+
+- **No CORS.** The browser only talks to the frontend origin.
+- **No API URL in the client bundle.** The URL is server-only.
+- **Cookies just work** when auth arrives (Phase 32), because
+  everything is on one origin.
+
+### Configuration
+
+`API_URL` lives in `apps/web/.env.local` (git-ignored). Copy
+`apps/web/.env.example` and adjust:
+
+```bash
+cp apps/web/.env.example apps/web/.env.local
+```
+
+For local development, the value is `http://localhost:3001`.
+
+The variable has **no** `NEXT_PUBLIC_` prefix, so it is never
+included in the browser bundle. Only Server Components and the route
+handler read it.
+
+### Where types come from
+
+The web app defines its own copies of the API response shapes in
+`apps/web/src/lib/types.ts`. They mirror the interfaces in
+`apps/api/src/events/events.service.ts` and are duplicated for the
+moment; a future phase lifts the shared ones into
+`@eventra/shared`. If a shape drifts, the mismatch surfaces as a
+runtime error on first render.
+
+### Current routes
+
+| Route | Kind | Purpose |
+| --- | --- | --- |
+| `/` | Page (Server) | Discovery list. Reads `q`, `category`, `tag` from the URL. |
+| `/api/events` | Route handler | Proxy to the backend `GET /events`. |
+
 ## Environment variables
 
 Copy the template and fill in your own values:
