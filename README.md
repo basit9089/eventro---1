@@ -44,6 +44,62 @@ pnpm install
 | `pnpm format:check` | Check formatting without writing (used by CI). |
 | `pnpm typecheck` | Type-check every workspace package that has a `typecheck` script. |
 
+## UI system
+
+The frontend's design tokens and base components live under
+`apps/web/src/`. Tailwind v4 uses CSS-first configuration, so tokens
+are defined in `src/app/globals.css` rather than a
+`tailwind.config.js`.
+
+### Design tokens
+
+Semantic, not palette-based. A component uses `bg-surface` or
+`text-muted-foreground`; it never uses `bg-neutral-100`.
+
+| Token | Purpose |
+| --- | --- |
+| `background` / `foreground` | Page background and default text. |
+| `surface` / `surface-foreground` | Cards, inputs, elevated panels. |
+| `muted` / `muted-foreground` | Secondary backgrounds and secondary text. |
+| `border` | Dividers and input outlines. |
+| `primary` / `primary-hover` / `primary-foreground` | Brand actions. |
+| `danger` / `danger-hover` / `danger-foreground` | Destructive actions and errors. |
+| `success` / `success-foreground` | Confirmation states. |
+
+Dark mode is driven by `prefers-color-scheme`. There is **no toggle
+UI** yet — a persistent toggle is a real feature that needs user
+state, and it will arrive with auth (Phase 32). For now, the
+operating system decides.
+
+Because dark mode is a *value* swap, no component ever writes
+`dark:` variants. If you find yourself reaching for `dark:bg-...`,
+add a token instead.
+
+### Layout primitives
+
+- `<Container>` — centred content wrapper with consistent padding.
+- `<Stack direction="row|col" gap="sm|md|lg">` — flex layout with a
+  fixed set of gaps.
+
+Anything more expressive uses raw Tailwind classes. The two
+primitives exist so that the same three gaps and the same max width
+are used everywhere without anyone re-deciding.
+
+### Components
+
+`Button`, `Input`, `Card`, `Badge`. Each accepts native HTML props
+and a `className` that merges correctly with the built-in styles.
+
+`buttonClasses(variant, size)` returns the class string without
+rendering a button, so links that should look like buttons
+(`<Link className={buttonClasses('primary')}>`) stay visually
+consistent.
+
+### Preview route
+
+`http://localhost:3000/ui` renders every primitive. Not linked from
+anywhere. Toggle your OS theme and reload to check both schemes.
+
 ## Environment variables
 
 Copy the template and fill in your own values:

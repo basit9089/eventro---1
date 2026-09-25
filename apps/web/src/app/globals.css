@@ -1,3 +1,101 @@
-/* Single Tailwind entry point for the whole app.
-   A later phase will add design tokens here; for now this is enough. */
 @import 'tailwindcss';
+
+/* ============================================================
+ * Eventra design tokens
+ *
+ * Two indirections, on purpose:
+ *
+ *   :root / @media           --evt-background  (raw values, swapped by scheme)
+ *   @theme inline            --color-background (exposed to Tailwind)
+ *   utilities                bg-background      (what components use)
+ *
+ * The middle layer is what makes dark mode a *value* swap instead
+ * of a *class* swap. No component ever writes `dark:bg-...`.
+ * ============================================================ */
+
+:root {
+  /* Surfaces and text */
+  --evt-background: #fafafa;
+  --evt-foreground: #0a0a0a;
+  --evt-surface: #ffffff;
+  --evt-surface-foreground: #0a0a0a;
+  --evt-muted: #f4f4f5;
+  --evt-muted-foreground: #71717a;
+  --evt-border: #e4e4e7;
+
+  /* Brand / actions */
+  --evt-primary: #4f46e5;
+  --evt-primary-hover: #4338ca;
+  --evt-primary-foreground: #ffffff;
+
+  /* Status */
+  --evt-danger: #dc2626;
+  --evt-danger-hover: #b91c1c;
+  --evt-danger-foreground: #ffffff;
+  --evt-success: #16a34a;
+  --evt-success-foreground: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --evt-background: #0a0a0a;
+    --evt-foreground: #fafafa;
+    --evt-surface: #18181b;
+    --evt-surface-foreground: #fafafa;
+    --evt-muted: #27272a;
+    --evt-muted-foreground: #a1a1aa;
+    --evt-border: #3f3f46;
+
+    --evt-primary: #6366f1;
+    --evt-primary-hover: #818cf8;
+    --evt-primary-foreground: #ffffff;
+
+    --evt-danger: #ef4444;
+    --evt-danger-hover: #f87171;
+    --evt-danger-foreground: #ffffff;
+    --evt-success: #22c55e;
+    --evt-success-foreground: #0a0a0a;
+  }
+}
+
+@theme inline {
+  /* Colours */
+  --color-background: var(--evt-background);
+  --color-foreground: var(--evt-foreground);
+  --color-surface: var(--evt-surface);
+  --color-surface-foreground: var(--evt-surface-foreground);
+  --color-muted: var(--evt-muted);
+  --color-muted-foreground: var(--evt-muted-foreground);
+  --color-border: var(--evt-border);
+  --color-primary: var(--evt-primary);
+  --color-primary-hover: var(--evt-primary-hover);
+  --color-primary-foreground: var(--evt-primary-foreground);
+  --color-danger: var(--evt-danger);
+  --color-danger-hover: var(--evt-danger-hover);
+  --color-danger-foreground: var(--evt-danger-foreground);
+  --color-success: var(--evt-success);
+  --color-success-foreground: var(--evt-success-foreground);
+
+  /* Radii */
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+
+  /* Typography */
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+}
+
+/* Base layer: make a bare `border` utility pick up our border colour
+   instead of currentColor, which is the Tailwind default and almost
+   never what we want. */
+@layer base {
+  * {
+    border-color: var(--color-border);
+  }
+
+  html {
+    font-family: var(--font-sans);
+  }
+}
