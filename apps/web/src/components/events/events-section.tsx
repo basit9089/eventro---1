@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 
 import { Button } from '@/components/ui/button';
 import type { EventListResponse, EventSummary } from '@/lib/types';
@@ -18,6 +18,12 @@ export interface EventsSectionProps {
    * within the same filter set (Phase 24's cursor contract).
    */
   query: Record<string, string | undefined>;
+  /**
+   * Rendered instead of the default "no events yet" message when
+   * the list is empty. Used by the search page to say "no results
+   * for 'jazz'" rather than "check back soon".
+   */
+  emptyState?: ReactNode;
 }
 
 /**
@@ -34,7 +40,12 @@ export interface EventsSectionProps {
  * source of truth for `items` and `nextCursor` avoids the subtle
  * bugs that come from two renderers disagreeing about sequence.
  */
-export function EventsSection({ initialItems, initialCursor, query }: EventsSectionProps) {
+export function EventsSection({
+  initialItems,
+  initialCursor,
+  query,
+  emptyState,
+}: EventsSectionProps) {
   const [items, setItems] = useState<EventSummary[]>(initialItems);
   const [cursor, setCursor] = useState<string | null>(initialCursor);
   const [loading, setLoading] = useState(false);
@@ -72,7 +83,7 @@ export function EventsSection({ initialItems, initialCursor, query }: EventsSect
   }
 
   if (items.length === 0) {
-    return <EmptyState />;
+    return <>{emptyState ?? <DefaultEmptyState />}</>;
   }
 
   return (
@@ -104,7 +115,7 @@ export function EventsSection({ initialItems, initialCursor, query }: EventsSect
   );
 }
 
-function EmptyState() {
+function DefaultEmptyState() {
   return (
     <div className="border-border rounded-lg border border-dashed py-16 text-center">
       <p className="text-foreground font-medium">No events to show yet</p>

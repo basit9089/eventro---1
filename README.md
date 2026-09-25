@@ -170,6 +170,7 @@ runtime error on first render.
 | Route | Kind | Purpose |
 | --- | --- | --- |
 | `/` | Page (Server) | Discovery list. Reads `q`, `category`, `tag` from the URL. |
+| `/search` | Page (Server) | Search results for `?q=`, `?category=`, `?tag=`. |
 | `/events/[code]` | Page (Server) | Event detail. |
 | `/api/events` | Route handler | Proxy to the backend `GET /events`. |
 | `/ui` | Page | Development preview of UI primitives. |
@@ -235,6 +236,34 @@ page share one API request.
 for owner/admin actions. That slot renders nothing today because the
 frontend's fetch is anonymous — no session cookie is being sent.
 Phase 32 (Auth UI) forwards the session and the slot becomes live.
+
+### Search
+
+The search box lives in the header (desktop) and at the top of the
+mobile drawer. Submitting it navigates to `/search?q=<term>`, which
+renders results using the same list component as the home page.
+
+`/` and `/search` both call the same API endpoint
+(`GET /events?q=…`) and render the same `EventsSection`. The
+difference is presentation: the home page is a browse experience with
+its own title; the search page is scoped to a term, shows "Results
+for 'term'", and has its own empty state ("No events match").
+
+**Behaviour:**
+
+- **Input prefill.** The box shows the current `?q=` value on
+  navigation. Navigating between `/search?q=a` and `/search?q=b`
+  updates the input; typing into the input does not touch the URL
+  until you submit.
+- **No term.** `/search` with no `q` shows a prompt and does not
+  call the API.
+- **No results.** The list renders the search-specific empty state
+  with a link back to discovery.
+- **No JavaScript.** The form falls back to a native GET submission
+  that reaches the same URL.
+
+**Not yet present:** live suggestions, recent searches, filters on
+the search page (Phase 31), sort options in the search UI (Phase 31).
 
 ## Environment variables
 
